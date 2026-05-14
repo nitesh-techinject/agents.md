@@ -31,7 +31,7 @@ amendable_by: senior-architect
 
 **Target packages — not yet present:** `packages/models/` (`@repo/models`) and `packages/trpc` (`@repo/trpc`) are the target shared packages. Until both are populated, keep the **layer rules** and **DTO laws**; implement transport with the **current** REST/AppServer stack and colocated types under `packages/features/**/models/`. Treat absent packages as absent for import purposes — do not add tsconfig paths until the package exists.
 
-**Toolchain:** Workspaces use **Bun** (`packageManager` + scripts). Prefer `bun add --filter <packageName> <dep>` (not `pnpm`) when adding dependencies.
+**Toolchain:** Workspaces use **Bun** with a pinned version — `"packageManager": "bun@1.1.x"` in the root `package.json` and a matching `.bun-version` file at the repo root so CI and dev environments resolve identically. Linker mode: **hoisted** (`bun install --linker=hoisted`) — a single resolved copy of each shared dep across the workspace; root `package.json` `resolutions` pin transitive versions when they drift. Prefer `bun add --filter <packageName> <dep>` (not `pnpm`) when adding dependencies. Task orchestration uses **Turborepo** (`turbo.json`) with cached tasks for `build`, `check:types`, `check:lint`, and `test`; CI shares the cache via Turborepo remote cache.
 
 ---
 
@@ -49,9 +49,9 @@ amendable_by: senior-architect
 | # | Law | Why |
 |---|-----|-----|
 | 1 | MVP + Repository architecture | Testable, layer-isolated |
-| 2 | No client-side state caching | Stale data causes silent bugs. Banned: React Query, SWR, `@trpc/react-query`, module-scoped server-state caches. **Allowed**: pure-function memoization, CDN caching, HTTP `Cache-Control` headers. |
+| 2 | No cross-component server-state caching | Stale data causes silent bugs. **Banned**: React Query, SWR, `@trpc/react-query`, module-scoped server-state caches, any library that survives component unmount. **Allowed**: per-component `useState` holding a fetch result (dies with the component), per-request memoization within a single Service call, pure-function memoization, CDN caching, HTTP `Cache-Control` headers, **React Hook Form** (form state ≠ server state). The principle is *no shared, persistent cache of server responses* — not *no local copies of data*. |
 | 3 | No optimistic UI on admin surfaces | Reduces state divergence. **Storefront exception**: customer-facing e-commerce surfaces may use optimistic UI (Decision #23). |
-| 4 | Repos and Presenters return `DTO<T>` / `PAGINATED_DTO<T>` — never throw; every failure return MUST be preceded by `logger.error` | Uniform error handling + full observability |
+| 4 | Repos and Presenters return `DTO<T>` (lists are `DTO<Paginated<T>>`) — never throw; every failure return MUST be preceded by `logger.error` | Uniform error handling + full observability; one envelope shape across the codebase |
 | 5 | DTOs and models live in `@repo/models` | Single source of truth, shared across apps |
 | 6 | TypeScript strict mode, no `any`, no `enum` | Type safety pays off at scale |
 | 7 | No `console.*` | All observability goes through `@repo/telemetry` logger |
@@ -106,6 +106,65 @@ Aliases are defined in `tsconfig.base.json`. Common ones:
 
 App-specific aliases (e.g. `@/*` → `<your-app>/src/*`) are defined in each app's own `tsconfig.json` — **not** in `tsconfig.base.json`. See § 12 for the full alias table and pattern.
 
+### `tsconfig.base.json` reference
+
+Every app and package extends this base. Apps add their own `@/*` path in their own `tsconfig.json` (which `extends: "../../tsconfig.base.json"`).
+
+```jsonc
+{
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@core/dto":          ["packages/core/src/dto/dto.ts"],
+      "@core/dto/helpers":  ["packages/core/src/dto/helpers.ts"],
+      "@core/types/*":      ["packages/core/src/types/*"],
+      "@core/*":            ["packages/core/src/*"],
+      "@features/*":        ["packages/features/src/*"],
+      "@database/*":        ["packages/database/src/*"],
+      "@providers/*":       ["packages/providers/src/*"],
+      "@repo/telemetry":    ["packages/telemetry/src/index.ts"],
+      "@telemetry/*":       ["packages/telemetry/src/*"]
+      // Add "@repo/models/*" and "@repo/trpc" entries when those packages land.
+    }
+  }
+}
+```
+
+The four strictness flags (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`, `isolatedModules`) are non-negotiable. They underpin patterns the DTO layer relies on — most importantly, `const [row] = await db...returning()` types `row` as `Row | undefined`, which forces the `if (!row) return notFound(...)` check shown throughout § 7b.
+
+### Package dependency rules
+
+Enforced by `eslint-plugin-boundaries`. New cross-package edges require a § 10 decision.
+
+| Package | May import | Must NOT import |
+|---------|-----------|-----------------|
+| `@core/*` | `zod`, stdlib | Any other `@repo/*`, `@features/*`, `@database/*`, apps |
+| `@repo/telemetry` | stdlib, pino | Anything else in the monorepo |
+| `@repo/models` (target) | `zod`, `@core/types` | `@features/*`, `@database/*`, apps, `@providers/*` |
+| `@database/*` | `@core/*`, Drizzle, `@repo/telemetry` | `@features/*`, `@providers/*`, `@repo/trpc`, apps |
+| `@features/<domain-A>` | `@core/*`, `@database/*`, `@repo/telemetry`, `@repo/models`. May call another domain's Service **only via `ServiceProvider`** (e.g. `ServiceProvider.orderService.x(...)`), never via direct cross-domain package imports | `@providers/*` types directly, `@repo/trpc`, apps. Direct imports from `@features/<domain-B>/` (the indirection through `ServiceProvider` keeps the cross-domain edge visible in one place) |
+| `@providers/*` | `@features/*` | `@database/*` directly, apps |
+| `@repo/trpc` (target) | `@core/dto`, `@providers/*`, `@repo/models` | `@database/*` directly, apps |
+| `apps/<frontend>` — **client code** (`use client`, hooks, `_view.tsx`, `_form.tsx`, components) | `@core/*`, `@features/**/models` (types only), `@repo/models`, `@repo/trpc` (types only) | `@database/*`, `@providers/*`, `@features/*` runtime code, other apps |
+| `apps/<frontend>` — **server code** (Server Components, route handlers, server actions, `lib/auth/server.ts`) | Same as client code **plus** `@providers/*` and `@features/*` runtime — to call Services directly per § 27. Note: `lib/api/trpc.ts` is browser-only and stays out of server files. | `@database/*` directly, other apps |
+| `apps/<api>` | `@core/*`, `@features/*`, `@providers/*`, `@repo/trpc`, `@database/*` | Code from another app, `@features/**/models` shaped types that belong to another bounded context |
+
+**Cross-app rule:** `apps/<X>` never imports from `apps/<Y>`. Shared code goes into a package.
+
+**`peerDependencies` vs `dependencies`:** internal `@repo/*` packages list workspace deps as `dependencies` with `"workspace:*"`. External libs the consumer is expected to bring (e.g. `react` for `@repo/ui`) live in `peerDependencies`.
+
 ### Layer table
 
 | Layer | Lives in | Depends on | Returns |
@@ -131,15 +190,15 @@ App-specific aliases (e.g. `@/*` → `<your-app>/src/*`) are defined in each app
 
 ```ts
 // lib/contacts/repositories/contact.repo.ts  ← INTERFACE (no I prefix)
-import type { DTO, PAGINATED_DTO } from "@core/dto";
+import type { DTO, Paginated } from "@core/dto";
 import type { ParsedContact, CreateContactDTO, ContactQueryDTO } from "@features/contacts/models/contacts.types";
 
 export interface ContactRepo {
-  getAll(query: ContactQueryDTO,                      signal: AbortSignal): Promise<PAGINATED_DTO<ParsedContact>>;
-  getById(id: number,                                 signal: AbortSignal): Promise<DTO<ParsedContact>>;
-  create(body: CreateContactDTO,                      signal: AbortSignal): Promise<DTO<ParsedContact>>;
-  update(id: number, body: Partial<CreateContactDTO>, signal: AbortSignal): Promise<DTO<ParsedContact>>;
-  remove(id: number,                                  signal: AbortSignal): Promise<DTO<null>>;
+  getAll(query: ContactQueryDTO,                      signal?: AbortSignal): Promise<DTO<Paginated<ParsedContact>>>;
+  getById(id: number,                                 signal?: AbortSignal): Promise<DTO<ParsedContact>>;
+  create(body: CreateContactDTO,                      signal?: AbortSignal): Promise<DTO<ParsedContact>>;
+  update(id: number, body: Partial<CreateContactDTO>, signal?: AbortSignal): Promise<DTO<ParsedContact>>;
+  remove(id: number,                                  signal?: AbortSignal): Promise<DTO<null>>;
 }
 ```
 
@@ -154,7 +213,7 @@ import type { ParsedContact, CreateContactDTO, ContactQueryDTO }
                             from "@features/contacts/models/contacts.types";
 
 export class ContactHttpRepo implements ContactRepo {
-  getAll(query: ContactQueryDTO, signal: AbortSignal) {
+  getAll(query: ContactQueryDTO, signal?: AbortSignal) {
     // FetchOptions has no `params` key — build the URL manually
     const p = new URLSearchParams();
     if (query.page)   p.append("page",   String(query.page));
@@ -162,10 +221,10 @@ export class ContactHttpRepo implements ContactRepo {
     if (query.search?.trim()) p.append("search", query.search.trim());
     return api.list<ParsedContact>(`${ENDPOINTS.contacts.list}?${p}`, { signal });
   }
-  getById(id: number, signal: AbortSignal)                                 { return api.get<ParsedContact>(ENDPOINTS.contacts.byId(id), { signal }); }
-  create(body: CreateContactDTO, signal: AbortSignal)                      { return api.post<ParsedContact>(ENDPOINTS.contacts.list, body, { signal }); }
-  update(id: number, body: Partial<CreateContactDTO>, signal: AbortSignal) { return api.put<ParsedContact>(ENDPOINTS.contacts.byId(id), body, { signal }); }
-  remove(id: number, signal: AbortSignal)                                  { return api.delete<null>(ENDPOINTS.contacts.byId(id), { signal }); }
+  getById(id: number, signal?: AbortSignal)                                 { return api.get<ParsedContact>(ENDPOINTS.contacts.byId(id), { signal }); }
+  create(body: CreateContactDTO, signal?: AbortSignal)                      { return api.post<ParsedContact>(ENDPOINTS.contacts.list, body, { signal }); }
+  update(id: number, body: Partial<CreateContactDTO>, signal?: AbortSignal) { return api.put<ParsedContact>(ENDPOINTS.contacts.byId(id), body, { signal }); }
+  remove(id: number, signal?: AbortSignal)                                  { return api.delete<null>(ENDPOINTS.contacts.byId(id), { signal }); }
 }
 ```
 
@@ -221,24 +280,24 @@ const ContactListDTO = paginatedDtoSchema(ParsedContactSchema);
 export class ContactTRPCRepo implements ContactRepo {
   constructor(private readonly client: TRPCProvider) {}
 
-  async getAll(query: ContactQueryDTO, signal: AbortSignal) {
-    try { return ContactListDTO.parse(await this.client.contact.list.query(query, { signal })); }
-    catch (err) { return trpcPaginatedErr(err); }
-  }
-  async getById(id: number, signal: AbortSignal) {
-    try { return ContactDTO.parse(await this.client.contact.getById.query({ id }, { signal })); }
+  async getAll(query: ContactQueryDTO, signal?: AbortSignal) {
+    try { return await this.client.contact.list.query(query, { signal }); }
     catch (err) { return trpcErr(err); }
   }
-  async create(body: CreateContactDTO, signal: AbortSignal) {
-    try { return ContactDTO.parse(await this.client.contact.create.mutate({ body }, { signal })); }
+  async getById(id: number, signal?: AbortSignal) {
+    try { return await this.client.contact.getById.query({ id }, { signal }); }
     catch (err) { return trpcErr(err); }
   }
-  async update(id: number, body: Partial<CreateContactDTO>, signal: AbortSignal) {
-    try { return ContactDTO.parse(await this.client.contact.update.mutate({ id, body }, { signal })); }
+  async create(body: CreateContactDTO, signal?: AbortSignal) {
+    try { return await this.client.contact.create.mutate({ body }, { signal }); }
     catch (err) { return trpcErr(err); }
   }
-  async remove(id: number, signal: AbortSignal) {
-    try { return ContactDTO.parse(await this.client.contact.remove.mutate({ id }, { signal })); }
+  async update(id: number, body: Partial<CreateContactDTO>, signal?: AbortSignal) {
+    try { return await this.client.contact.update.mutate({ id, body }, { signal }); }
+    catch (err) { return trpcErr(err); }
+  }
+  async remove(id: number, signal?: AbortSignal) {
+    try { return await this.client.contact.remove.mutate({ id }, { signal }); }
     catch (err) { return trpcErr(err); }
   }
 }
@@ -248,16 +307,16 @@ export class ContactTRPCRepo implements ContactRepo {
 
 ```ts
 // lib/contacts/presenter/contact.presenter.ts  ← INTERFACE
-import type { DTO, PAGINATED_DTO } from "@core/dto";
+import type { DTO, Paginated } from "@core/dto";
 import type { ParsedContact, CreateContactDTO, ContactQueryDTO } from "@features/contacts/models/contacts.types";
 
 export interface ContactPresenter {
-  getAll(query: ContactQueryDTO,                      signal: AbortSignal): Promise<PAGINATED_DTO<ParsedContact>>;
-  onSubmit(body: CreateContactDTO,                    signal: AbortSignal): Promise<DTO<ParsedContact>>;
-  onUpdate(id: number, body: Partial<CreateContactDTO>, signal: AbortSignal): Promise<DTO<ParsedContact>>;
-  onDelete(id: number,                                signal: AbortSignal): Promise<DTO<null>>;
+  getAll(query: ContactQueryDTO,                      signal?: AbortSignal): Promise<DTO<Paginated<ParsedContact>>>;
+  onSubmit(body: CreateContactDTO,                    signal?: AbortSignal): Promise<DTO<ParsedContact>>;
+  onUpdate(id: number, body: Partial<CreateContactDTO>, signal?: AbortSignal): Promise<DTO<ParsedContact>>;
+  onDelete(id: number,                                signal?: AbortSignal): Promise<DTO<null>>;
   /** Used by async validation (§ 12.3) — add when email-uniqueness endpoint exists */
-  checkEmailAvailable(email: string,                  signal: AbortSignal): Promise<DTO<{ available: boolean }>>;
+  checkEmailAvailable(email: string,                  signal?: AbortSignal): Promise<DTO<{ available: boolean }>>;
 }
 ```
 
@@ -269,11 +328,11 @@ import type { ContactRepo }       from "../repositories/contact.repo";
 export class ContactHttpPresenter implements ContactPresenter {
   constructor(private readonly repo: ContactRepo) {}
 
-  getAll(query: ContactQueryDTO, signal: AbortSignal)                      { return this.repo.getAll(query, signal); }
-  onSubmit(body: CreateContactDTO, signal: AbortSignal)                    { return this.repo.create(body, signal); }
-  onUpdate(id: number, body: Partial<CreateContactDTO>, signal: AbortSignal) { return this.repo.update(id, body, signal); }
-  onDelete(id: number, signal: AbortSignal)                                { return this.repo.remove(id, signal); }
-  checkEmailAvailable(email: string, signal: AbortSignal)                  { return this.repo.checkEmailAvailable(email, signal); }
+  getAll(query: ContactQueryDTO, signal?: AbortSignal)                      { return this.repo.getAll(query, signal); }
+  onSubmit(body: CreateContactDTO, signal?: AbortSignal)                    { return this.repo.create(body, signal); }
+  onUpdate(id: number, body: Partial<CreateContactDTO>, signal?: AbortSignal) { return this.repo.update(id, body, signal); }
+  onDelete(id: number, signal?: AbortSignal)                                { return this.repo.remove(id, signal); }
+  checkEmailAvailable(email: string, signal?: AbortSignal)                  { return this.repo.checkEmailAvailable(email, signal); }
 }
 ```
 
@@ -401,11 +460,11 @@ All TypeScript lib/package files use **`<kebab-feature>.<role>.ts`**. The export
 
 ## § 5 DTO Envelope
 
-Every Repo, Presenter, and Service method returns one of:
+Every Repo, Presenter, and Service method returns `DTO<T>`. Lists return `DTO<Paginated<T>>` — there is **no separate `PAGINATED_DTO`** envelope (Decision #30).
 
 ```ts
-DTO<T>           // single item
-PAGINATED_DTO<T> // paginated list
+DTO<T>              // single item, or any non-list payload
+DTO<Paginated<T>>   // paginated list — pagination meta nested inside `data`
 ```
 
 ### DTO shape — discriminated union (from `@core/dto`)
@@ -427,35 +486,25 @@ interface FailedDTO<E = unknown> {
 }
 
 export type DTO<T, E = unknown> = SuccessDTO<T> | FailedDTO<E>;
-
-// Paginated variants — pagination fields are FLAT on the object, not nested
-interface PaginatedSuccessDTO<T> {
-  success:     true;
-  code:        SUCCESS_CODES;
-  message:     string | null;
-  data:        T[];
-  currentPage: number;
-  limit:       number;
-  total:       number;
-  totalPages:  number;
-}
-
-interface PaginatedFailedDTO<E = unknown> {
-  success:     false;
-  code:        HANDLED_ERROR_CODES | UNHANDLED_ERROR_CODES;
-  message:     string;
-  data:        null;
-  error:       E | null;
-  currentPage: number;
-  limit:       number;
-  total:       number;
-  totalPages:  number;
-}
-
-export type PAGINATED_DTO<T, E = unknown> = PaginatedSuccessDTO<T> | PaginatedFailedDTO<E>;
 ```
 
 The discriminated union means TypeScript narrows `data` to `T` (non-null) whenever `success === true`.
+
+### `Paginated<T>` — the list payload (from `@core/dto`)
+
+```ts
+export interface Paginated<T> {
+  items:       T[];
+  currentPage: number;
+  limit:       number;
+  total:       number;
+  totalPages:  number;
+}
+```
+
+A list endpoint returns `DTO<Paginated<T>>`. On success, `dto.data` is a `Paginated<T>` — read items via `dto.data.items` and pagination meta via `dto.data.currentPage` / `.limit` / `.total` / `.totalPages`. On failure, `dto.data` is `null` and `dto.message` carries the error string, same as any other `DTO<T>`.
+
+> **Legacy `PAGINATED_DTO<T>` is deprecated** (still exported from `@core/dto` for callers that haven't migrated — see § 11 backlog). New code MUST use `DTO<Paginated<T>>`.
 
 ### DTO raw builders (from `@core/dto`)
 
@@ -468,16 +517,12 @@ Use these directly when the helpers below don't cover your case:
 | `DTO.UnhandledError(message, code, error?)` | 5xx / unexpected errors |
 | `DTO.FromFailure(message, code, error?)` | When the code may be either handled OR unhandled (e.g. forwarding an error from a lower layer where you don't know which branch it is) |
 | `DTO.FromHttpStatus(message, httpStatus, error?)` | When you only have a numeric HTTP status (e.g. in `trpcErr`) — maps ≥500 to `INTERNAL_SERVER_ERROR`, else `BAD_REQUEST` |
-| `PAGINATED.Success(data, code, currentPage, limit, total, totalPages)` | Paginated success |
-| `PAGINATED.HandledError(message, code, error?)` | Known 4xx on a list endpoint |
-| `PAGINATED.UnhandledError(message, code, error?)` | 5xx on a list endpoint |
-| `PAGINATED.FromFailure(message, code, error?)` | Paginated equivalent of `DTO.FromFailure` |
 
 ### DTO helpers (from `@core/dto/helpers`)
 
 > **Setup required:** Create `packages/core/src/dto/helpers.ts`, add `"./dto/helpers"` to `packages/core/package.json` exports, and add `"@core/dto/helpers"` to `tsconfig.base.json` paths before using these imports.
 
-Use these instead of hand-rolling literal objects. Each is a thin wrapper over the `DTO.*` / `PAGINATED.*` builders:
+Use these instead of hand-rolling literal objects. Each is a thin wrapper over the `DTO.*` builders:
 
 ```ts
 // Success helpers
@@ -497,24 +542,27 @@ export const badRequest  = <E = unknown>(message = "Bad request",    error: E | 
 export const serverError = <E = unknown>(message = "Internal error", error: E | null = null): FailedDTO<E> =>
   DTO.UnhandledError(message, DTO_CODE.INTERNAL_SERVER_ERROR, error);
 
-// Paginated success — note: currentPage NOT page
+// Pagination meta — used to build a Paginated<T> payload
 export interface PaginationMeta {
-  currentPage: number;  // ← flat field — no nested `pagination` key
+  currentPage: number;
   limit:       number;
   total:       number;
   totalPages:  number;
 }
 
-export const okPaginated = <T>(data: T[], p: PaginationMeta): PAGINATED_DTO<T> =>
-  PAGINATED.Success(data, DTO_CODE.SUCCESS, p.currentPage, p.limit, p.total, p.totalPages);
+// Paginated success — returns DTO<Paginated<T>>, NOT PAGINATED_DTO<T>
+export const okPaginated = <T>(items: T[], p: PaginationMeta): SuccessDTO<Paginated<T>> =>
+  DTO.Success({ items, ...p }, DTO_CODE.SUCCESS, null);
 
-// Paginated failure — use when a list endpoint fails entirely
-export const serverErrorPaginated = <E = unknown>(message = "Internal error", error: E | null = null): PAGINATED_DTO<never, E> =>
-  PAGINATED.UnhandledError(message, DTO_CODE.INTERNAL_SERVER_ERROR, error);
+// Paginated failure — same DTO<Paginated<T>> envelope; data is null on failure
+export const notFoundPaginated = <T = unknown, E = unknown>(message = "Not found", error: E | null = null): FailedDTO<E> =>
+  DTO.HandledError(message, DTO_CODE.NOT_FOUND, error);
 
-export const notFoundPaginated = <E = unknown>(message = "Not found", error: E | null = null): PAGINATED_DTO<never, E> =>
-  PAGINATED.HandledError(message, DTO_CODE.NOT_FOUND, error);
+export const serverErrorPaginated = <T = unknown, E = unknown>(message = "Internal error", error: E | null = null): FailedDTO<E> =>
+  DTO.UnhandledError(message, DTO_CODE.INTERNAL_SERVER_ERROR, error);
 ```
+
+> The `*Paginated` helper names exist only to make the intent explicit at the callsite. They return the **same `DTO<T>` envelope** as their non-paginated counterparts — there's no second envelope type to learn.
 
 ### DTO_CODE catalog
 
@@ -529,6 +577,132 @@ export const notFoundPaginated = <E = unknown>(message = "Not found", error: E |
 | 409 | CONFLICT | Show specific conflict message |
 | 422 | UNPROCESSABLE_ENTITY | Show field-level errors |
 | 500 | INTERNAL_SERVER_ERROR | Show generic error toast |
+
+### Validation failure DTO
+
+For 422 responses, the `error` payload carries field-level detail. The shape is exported as `ValidationFailedDTO`:
+
+```ts
+export interface FieldError {
+  field:   string;   // dot-path for nested fields: "address.city"
+  message: string;   // translation key (§ 13), never raw English
+}
+
+export type ValidationFailedDTO = FailedDTO<{ fields: FieldError[] }>;
+
+export const validationFailed = (fields: FieldError[], message = "Validation failed"): ValidationFailedDTO =>
+  DTO.HandledError(message, DTO_CODE.UNPROCESSABLE_ENTITY, { fields });
+```
+
+tRPC procedures get this shape automatically when Zod input parsing fails — `errorFormatter` (§ 7) attaches `zodError.flatten()`. REST handlers must construct it explicitly via `validationFailed(...)` (or `serverError`/`notFound` for the other failure shapes).
+
+### HTTP method × status matrix
+
+Applies to every REST route under `/api/v1/<resource>` and every tRPC procedure mapped to one:
+
+| Method | Path | Allowed statuses |
+|--------|------|------------------|
+| GET | `/<resource>` | 200, 401, 403, 429 |
+| GET | `/<resource>/:id` | 200, 401, 403, 404, 429 |
+| POST | `/<resource>` | 201, 400, 401, 403, 409, 422, 429 |
+| PUT | `/<resource>/:id` | 200, 400, 401, 403, 404, 422, 429 |
+| PATCH | `/<resource>/:id` | 200, 400, 401, 403, 404, 422, 429 |
+| DELETE | `/<resource>/:id` | 200, 401, 403, 404, 429 |
+
+**DELETE returns 200 with a `DTO<null>` body, not 204 No Content** (Decision #31). Law #4 requires every response to carry the DTO envelope; 204 forbids a body and would force clients to branch on status code.
+
+---
+
+## § 5a REST Wire Contract
+
+The on-wire JSON for every REST response under `/api/v1/*`. This is the **public contract** that mobile clients, partners, and out-of-tree consumers depend on. Breaking the shape requires a versioned route per § 19.
+
+### 200 — single-item success
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+X-Request-Id: 5a8c1f...
+
+{
+  "success": true,
+  "code":    200,
+  "message": null,
+  "data":    { "id": 1, "first_name": "Ada", "email": "ada@example.com" }
+}
+```
+
+### 200 — paginated list success
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+
+{
+  "success":     true,
+  "code":        200,
+  "message":     null,
+  "data":        [ { "id": 1, "...": "..." } ],
+  "currentPage": 1,
+  "limit":       20,
+  "total":       142,
+  "totalPages":  8
+}
+```
+
+Pagination fields are **flat** on the envelope, not nested under a `meta` key (Decision #32). The discriminated union narrows `data` to `T[]` only when `success === true`, and field-level narrowing requires flat keys.
+
+### 422 — validation failed
+
+```http
+HTTP/1.1 422 Unprocessable Entity
+Content-Type: application/json; charset=utf-8
+
+{
+  "success": false,
+  "code":    422,
+  "message": "Validation failed",
+  "data":    null,
+  "error":   {
+    "fields": [
+      { "field": "email",      "message": "validation.emailInvalid" },
+      { "field": "first_name", "message": "validation.required" }
+    ]
+  }
+}
+```
+
+`error.fields[].message` is always a translation key (§ 13).
+
+### 500 — unhandled error
+
+```http
+HTTP/1.1 500 Internal Server Error
+Content-Type: application/json; charset=utf-8
+
+{
+  "success": false,
+  "code":    500,
+  "message": "Internal error",
+  "data":    null,
+  "error":   null
+}
+```
+
+`error` is **always `null` in production responses** for 5xx — internal exception details never cross the wire (§ 22). The full exception lives in the server log under the same `X-Request-Id`.
+
+### Guaranteed invariants
+
+| Field | Success path | Failure path |
+|-------|-------------|--------------|
+| `success` | `true` (literal) | `false` (literal) |
+| `code` | one of `SUCCESS_CODES` (200, 201) | one of `HANDLED_ERROR_CODES` / `UNHANDLED_ERROR_CODES` |
+| `message` | `string \| null` | `string` (never `null`) |
+| `data` | `T` or `T[]` | always `null` |
+| `error` | absent | `unknown \| null` |
+| `currentPage`, `limit`, `total`, `totalPages` | present only on paginated responses | present only on paginated responses |
+
+Every response carries an `X-Request-Id` header. Clients SHOULD echo it in bug reports — it correlates to the full server log and any trace span.
 
 ---
 
@@ -555,221 +729,35 @@ export const notFoundPaginated = <E = unknown>(message = "Not found", error: E |
 
 ### AbortSignal rule
 
-Every async Repo and Presenter method MUST accept `signal: AbortSignal` as last parameter.
+Every async Repo, Presenter, and Service method accepts **`signal?: AbortSignal`** as an optional last parameter and forwards it through to the underlying transport. Cancellation lifecycle is owned by hooks, not by callers (see Decision #28).
 
 ```ts
-// ✓ correct
-async getAll(query: FeatureQueryDTO, signal: AbortSignal): Promise<PAGINATED_DTO<ParsedItem>>
+// ✓ correct — optional signal, forwarded through; list payload is DTO<Paginated<T>>
+async getAll(query: FeatureQueryDTO, signal?: AbortSignal): Promise<DTO<Paginated<ParsedItem>>>
 
-// ✗ banned
-async getAll(query: FeatureQueryDTO): Promise<PAGINATED_DTO<ParsedItem>>
+// ✗ banned — required signal forces callers to construct throwaway controllers
+async getAll(query: FeatureQueryDTO, signal: AbortSignal): Promise<DTO<Paginated<ParsedItem>>>
+
+// ✗ banned — fake signal that can never be aborted
+presenter.getAll(query, new AbortController().signal);
 ```
 
-### Optional vs Nullable rule
+**Cancellation is sourced from one of four places, never inline:**
 
-**Prefer `T | null` over `T?` (optional) except in query parameters and API inputs.**
+| Source | Use for |
+|--------|---------|
+| `usePresenterQuery(fn, deps, opts?)` | List/detail fetches in `_view.tsx` — auto-aborts on unmount and on deps change |
+| `usePresenterMutation(fn)` | Form submits / destructive actions — aborts previous in-flight call when re-run |
+| `useDebouncedPresenterCheck(fn, ms)` | Async validation (email-uniqueness, etc.) — debounces and aborts on re-type |
+| `AbortSignal.timeout(ms)` / `AbortSignal.abort()` | Time-based cancel or test-time already-aborted signal — built-in, no `new` needed |
 
-Optional (`?:`) is appropriate only for:
-- Query parameters (`{ page?: number }`)
-- API request shapes (input DTOs)
-- Function parameters where absence is semantically meaningful
+**`new AbortController()` is restricted to four files in `@repo/ui-next`** (ESLint-enforced):
+- `packages/ui-next/src/hooks/cancellable.ts`
+- `packages/ui-next/src/hooks/use-presenter-query.ts`
+- `packages/ui-next/src/hooks/use-presenter-mutation.ts`
+- `packages/ui-next/src/hooks/use-debounced-presenter-check.ts`
 
-For all other cases, use **nullable** (`T | null`) to make nullability explicit:
-
-```ts
-// ✓ correct — nullable for domain types
-interface User {
-  name: string;
-  nickname: string | null;   // explicitly nullable
-  email: string | null;
-}
-
-// ✓ correct — optional for query/API inputs only
-interface UserQueryDTO {
-  page?: number;
-  limit?: number;
-  search?: string;
-}
-
-// ✗ banned — optional in domain types creates ambiguity
-interface User {
-  name: string;
-  nickname?: string;   // is this undefined or null? can't tell without docs
-}
-```
-
-**Why**: Optional (`T?`) conflates "absent from object" with "present but null." Nullable (`T | null`) makes the intent clear: the field exists, its value is null. This prevents subtle bugs where a field is undefined instead of null.
-```
-
-**Why**: Optional (`T?`) conflates "absent from object" with "present but null." Nullable (`T | null`) makes the intent clear: the field exists, its value is null. This prevents subtle bugs where a field is undefined instead of null.
-
-### Shared UI Components rule
-
-**All generic UI components must live in the shared `packages/ui` package — never duplicated in individual apps.**
-
-When adding a generic component (GenericInput, GenericButton, GenericTable, GenericModal, etc.):
-- Check `packages/ui/` first — if it exists there, import from `@repo/ui`
-- Only create app-local components for **feature-specific** UI (e.g., `ContactForm`, `OrderTable`)
-- Never copy-paste generic components across apps — contribute to `@repo/ui` instead
-
-```ts
-// ✓ correct — import from shared package
-import { GenericInput, GenericButton } from "@repo/ui";
-
-// ✗ banned — duplicating generic components in app
-import { GenericInput } from "@/components/generic/GenericInput";
-```
-
-**Why**: Duplicated generic components diverge over time, creating inconsistent UX and maintenance nightmares. A single source of truth in `@repo/ui` ensures consistency across all frontends.
-
-### `@repo/ui-next` — UI-only package
-
-The `@repo/ui-next` package contains **pure UI components only** — no business logic, no presenter calls, no app-specific dependencies.
-
-**Banned in ui-next:**
-- `PresenterProvider`, `cloudUploadPresenter`, or any presenter/service references
-- `@telemetry/logger` or any telemetry
-- `@/config/tenant` or any tenant-specific imports
-- `@core/*`, `@features/*`, `@database/*`, `@providers/*`
-- `@/` path aliases to app code
-
-**Allowed in ui-next:**
-- `@repo/ui-next/*` — self-references
-- External libs: `react`, `lucide-react`, `clsx`, `tailwind-merge`
-- Props that accept callbacks/handlers from the consuming app
-
-```tsx
-// ✓ CORRECT — upload handler injected via prop
-export interface ImageUploaderProps {
-  uploadHandler: (file: File) => Promise<string>;
-}
-
-// ✗ WRONG — hardcoded business logic
-import { PresenterProvider } from "@/lib/PresenterProvider";
-PresenterProvider.cloudUploadPresenter.uploadImage(file, { ... });
-```
-
-**Why**: UI packages should be framework-agnostic and theme-agnostic. Business logic lives in the consuming app, not in shared components.
-
-### Import paths in `@repo/ui-next`
-
-All imports within `@repo/ui-next` must use `@repo/ui-next/*` path aliases, not relative paths.
-
-```tsx
-// ✓ CORRECT — uses path alias
-import { cn } from "@repo/ui-next/utils";
-import { GenericButton } from "@repo/ui-next/GenericButton";
-
-// ✗ WRONG — relative path
-import { cn } from "./utils";
-import { GenericButton } from "./GenericButton";
-```
-
-**Why**: Consistency with monorepo conventions. Path aliases make refactoring easier and make imports self-documenting.
-
-### No barrel index.ts files
-
-**Never create `index.ts` files that re-export everything from a folder.**
-
-```ts
-// ✗ banned — barrel re-export
-export * from "./GenericButton";
-export * from "./GenericInput";
-export * from "./GenericTable";
-
-// ✓ correct — direct named imports
-import { GenericButton } from "@repo/ui-next/GenericButton";
-import { GenericInput } from "@repo/ui-next/GenericInput";
-```
-
-**Why**: Barrel files hide the actual file structure, make imports non-deterministic, and slow down IDE tooling. Direct imports are explicit and tree-shakeable.
-
-### Generic UI Components — CSS customization
-
-All generic UI components in `@repo/ui-next` must accept CSS customization props that can be overridden from the consuming app (theme-studio).
-
-**Required props for every component:**
-
-```ts
-interface CSSProps {
-  className?: string;     // Additional CSS classes
-  style?: React.CSSProperties; // Inline styles
-}
-```
-
-**Optional text case props (for components displaying text):**
-
-```ts
-interface TextCaseProps {
-  uppercase?: boolean;     // text-transform: uppercase
-  lowercase?: boolean;     // text-transform: lowercase
-  capitalize?: boolean;   // text-transform: capitalize
-  normalCase?: boolean;    // text-transform: none (reset)
-}
-```
-
-**Required prop patterns:**
-
-| Component | Required props |
-|-----------|---------------|
-| GenericButton | `className`, `style`, text case props |
-| GenericInput | `className`, `style`, `wrapperClassName` |
-| GenericBadge | `className`, `style`, text case props |
-| GenericTable | `className`, `style` for table wrapper |
-| GenericModal | `className`, `style` for modal body |
-| GenericCard | `className`, `style` |
-| GenericSelect | `className`, `style` |
-
-**Why**: Hardcoded styles prevent brand customization. Every generic component must accept `className` and `style` so the theme-studio can override via Tailwind config or custom CSS without modifying the package.
-
-### Generic UI Components — CSS Variables (Theme Injection)
-
-All generic UI components in `@repo/ui-next` must use CSS custom properties (`var(--color-*)`, `var(--shadow-*)`, `var(--radius-*)`) instead of hardcoded Tailwind color/shadow/radius classes. The consuming app (theme-studio) injects theme values via CSS custom properties on `:root`.
-
-**CSS Variables to use:**
-
-```css
-/* Colors */
---color-background, --color-foreground
---color-card, --color-card-foreground
---color-primary, --color-primary-foreground
---color-secondary, --color-secondary-foreground
---color-muted, --color-muted-foreground
---color-accent, --color-accent-foreground
---color-destructive, --color-destructive-foreground
---color-success, --color-success-foreground
---color-warning, --color-warning-foreground
---color-border, --color-input, --color-ring
---color-sidebar, --color-sidebar-foreground
---color-table-header, --color-table-row-hover, --color-table-border
-
-/* Radius */
---radius-sm, --radius-md, --radius-lg, --radius-xl, --radius-2xl
-
-/* Shadows */
---shadow-card, --shadow-card-hover, --shadow-dropdown
-
-/* Typography */
---font-sans, --font-mono, --font-size-base, --font-size-heading, --font-size-data
-```
-
-**How to use in components:**
-
-```tsx
-// ✓ CORRECT — uses CSS variable
-<button className="bg-[var(--color-primary)] text-[var(--color-primary-foreground)]" />
-
-// ✗ WRONG — hardcoded Tailwind class
-<button className="bg-primary text-primary-foreground" />
-```
-
-**Why**: CSS variables enable theme injection without rebuilding the package. theme-studio's `ThemeProvider` applies theme config to CSS variables on `:root`, and all generic components automatically pick up the new values. No per-component props needed for colors/shadows/radius.
-
-**Additional rule**: Components must still accept `className` and `style` for fine-grained overrides that go beyond the theme.
-
-**Font sizes**: Use `--font-size-heading` for headings/titles (default: 16px) and `--font-size-data` for data/tabular content (default: 13px). The base font size `--font-size-base` (default: 14px) is for body text. All font sizes are uniform across the entire repo via theme injection.
-
----
+Anywhere else, including tests, omit `signal` or use the static `AbortSignal.*` factories.
 
 ---
 
@@ -790,6 +778,9 @@ tRPC provides end-to-end type safety across API apps (backend) and Next.js front
 | `trpcErr` / `trpcPaginatedErr` imported from `@/lib/api/trpc` — never re-declared per repo | Single source of truth for tRPC → DTO error conversion |
 | Repos validate the response shape at runtime with `dtoSchema(...)` / `paginatedDtoSchema(...)` from `@core/dto` | Catches server/client schema drift; turns Zod failures into a typed failure DTO instead of throwing |
 | All procedure inputs validated with Zod | Single validation layer |
+| All procedure inputs are wrapped in `z.object({...})` — never bare `z.number()` / `z.string()` | Forward-compatibility when adding parameters; consistent `.query({...})` call shape on the client |
+| Procedure names are camelCase verbs/nouns mirroring the Repo interface: `list`, `getById`, `create`, `update`, `remove` | 1:1 mapping between Repo and Router; grep-friendly |
+| Business errors return `DTO<T>` with `success: false` — they do NOT throw `TRPCError` | `await trpc.contact.create.mutate(...)` resolves successfully even for "email taken"; clients never wrap calls in `try/catch`. `TRPCError` is reserved for `UNAUTHORIZED` (raised by `authedProc`) and `INTERNAL_SERVER_ERROR` (raised by `safeProc` for unhandled exceptions). This is a deliberate inversion of standard tRPC convention. |
 | New features use tRPC; existing REST routes migrate incrementally | No big-bang rewrite |
 
 ---
@@ -1001,6 +992,193 @@ bun add @trpc/client --filter @repo/<frontend-app>
 
 ---
 
+## § 7c Cancellation primitives (frontend)
+
+Decision #28 (§10) restricts `new AbortController()` to the four files below, which live in `@repo/ui-next/src/hooks/` so every Next.js app shares one implementation. Apps import directly via `@repo/ui-next/hooks/<file>` — no per-app re-exports.
+
+### `packages/ui-next/src/hooks/cancellable.ts` — the only non-hook file that may construct `AbortController`
+
+```ts
+// EXAMPLE
+export function cancellable<T>(
+  call: (signal: AbortSignal) => Promise<T>,
+): { promise: Promise<T>; cancel: () => void; signal: AbortSignal } {
+  const ctrl = new AbortController();
+  return { promise: call(ctrl.signal), cancel: () => ctrl.abort(), signal: ctrl.signal };
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+```
+
+Used for non-React callers (axios uploads in § 17, prefetch hooks, exports) where a hook isn't appropriate.
+
+### `packages/ui-next/src/hooks/use-presenter-query.ts` — list/detail fetches
+
+```ts
+// EXAMPLE — replace ParsedContact with your domain type
+import { useCallback, useEffect, useState, type DependencyList } from "react";
+import type { DTO, Paginated } from "@core/dto";
+
+interface QueryOptions {
+  enabled?:   boolean;   // skip the fetch entirely (default true)
+  timeoutMs?: number;    // optional auto-abort
+}
+
+type QueryResult<T> = {
+  data:    T | null;
+  error:   string | null;
+  loading: boolean;
+  refetch: () => void;
+};
+
+export function usePresenterQuery<T>(
+  fn:   (signal: AbortSignal) => Promise<DTO<T>>,                  // T is Paginated<U> for lists
+  deps: DependencyList,
+  opts: QueryOptions = {},
+): QueryResult<T> {
+  const { enabled = true, timeoutMs } = opts;
+  const [data, setData]       = useState<T | null>(null);
+  const [error, setError]     = useState<string | null>(null);
+  const [loading, setLoading] = useState(enabled);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    if (!enabled) { setLoading(false); return; }
+    const ctrl = new AbortController();
+    const signal = timeoutMs
+      ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(timeoutMs)])
+      : ctrl.signal;
+
+    setLoading(true);
+    fn(signal).then(dto => {
+      if (signal.aborted) return;
+      if (dto.success) { setData(dto.data); setError(null); }
+      else             { setError(dto.message); setData(null); }
+    }).finally(() => { if (!signal.aborted) setLoading(false); });
+
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [...deps, reloadKey, enabled]);
+
+  return { data, error, loading, refetch: useCallback(() => setReloadKey(k => k + 1), []) };
+}
+```
+
+### `packages/ui-next/src/hooks/use-presenter-mutation.ts` — form submits & destructive actions
+
+```ts
+// EXAMPLE
+import { useEffect, useRef, useState } from "react";
+import type { DTO } from "@core/dto";
+
+type MutationResult<TArgs, T> = {
+  run:     (args: TArgs) => Promise<DTO<T> | null>;  // null = aborted
+  cancel:  () => void;
+  loading: boolean;
+};
+
+export function usePresenterMutation<TArgs, T>(
+  fn: (args: TArgs, signal: AbortSignal) => Promise<DTO<T>>,
+): MutationResult<TArgs, T> {
+  const ctrlRef = useRef<AbortController | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => () => ctrlRef.current?.abort(), []);
+
+  async function run(args: TArgs) {
+    ctrlRef.current?.abort();                          // abort previous in-flight
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
+    setLoading(true);
+    try {
+      const dto = await fn(args, ctrl.signal);
+      return ctrl.signal.aborted ? null : dto;
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
+    }
+  }
+
+  return { run, cancel: () => ctrlRef.current?.abort(), loading };
+}
+```
+
+### `packages/ui-next/src/hooks/use-debounced-presenter-check.ts` — async validation (§ 12.3)
+
+```ts
+// EXAMPLE
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { DTO } from "@core/dto";
+
+export function useDebouncedPresenterCheck<TArgs, T>(
+  fn:      (args: TArgs, signal: AbortSignal) => Promise<DTO<T>>,
+  delayMs: number = 300,
+) {
+  const ctrlRef  = useRef<AbortController | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [validating, setValidating] = useState(false);
+
+  useEffect(() => () => {
+    ctrlRef.current?.abort();
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+
+  const check = useCallback((args: TArgs): Promise<DTO<T> | null> => {
+    return new Promise(resolve => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      ctrlRef.current?.abort();
+      timerRef.current = setTimeout(async () => {
+        const ctrl = new AbortController();
+        ctrlRef.current = ctrl;
+        setValidating(true);
+        try {
+          const dto = await fn(args, ctrl.signal);
+          resolve(ctrl.signal.aborted ? null : dto);
+        } finally {
+          if (!ctrl.signal.aborted) setValidating(false);
+        }
+      }, delayMs);
+    });
+  }, [fn, delayMs]);
+
+  /** Bypass the debounce — call directly. Use on form-submit, where re-validation must not be skipped (§ 12.3). */
+  const runImmediate = useCallback(async (args: TArgs): Promise<DTO<T>> => {
+    return fn(args, AbortSignal.timeout(5_000));
+  }, [fn]);
+
+  return { check, runImmediate, validating };
+}
+```
+
+### ESLint enforcement
+
+Add to the repo root ESLint config so `new AbortController()` cannot leak into callsites:
+
+```ts
+// EXAMPLE — add to the rules block in eslint.config.ts
+{
+  files: ["**/*.ts", "**/*.tsx"],
+  ignores: [
+    "**/packages/ui-next/src/hooks/cancellable.ts",
+    "**/packages/ui-next/src/hooks/use-presenter-query.ts",
+    "**/packages/ui-next/src/hooks/use-presenter-mutation.ts",
+    "**/packages/ui-next/src/hooks/use-debounced-presenter-check.ts",
+  ],
+  rules: {
+    "no-restricted-syntax": [
+      "error",
+      {
+        selector: "NewExpression[callee.name='AbortController']",
+        message: "Construct AbortController only inside the four canonical files (see § 7c, Decision #28). Use usePresenterQuery / usePresenterMutation / useDebouncedPresenterCheck, or AbortSignal.timeout()/abort()/any() instead.",
+      },
+    ],
+  },
+},
+```
+
+---
+
 ## § 7a Operational conventions (current repo)
 
 These rules reflect **what is in the tree today** and complement the tRPC **target** sections above.
@@ -1052,21 +1230,22 @@ The Service layer lives in `packages/features/src/<domain>/` and is the only lay
 
 | Rule | Why |
 |------|-----|
-| Service methods return `DTO<T>` / `PAGINATED_DTO<T>` — never throw | Same contract as Repos and Presenters |
+| Service methods return `DTO<T>` (lists are `DTO<Paginated<T>>`) — never throw | Same contract as Repos and Presenters |
 | Every failure return MUST be preceded by `logger.error` | Law #4 — full observability of every server-side error |
 | Use DTO helpers (`ok`, `created`, `notFound`, `serverError`, `okPaginated`) — never hand-roll literal objects | Consistency; helpers enforce the discriminated union shape |
 | Services receive `user: ParsedAuthenticatedCoreuser` where needed | Auth context flows down from tRPC context, not re-fetched |
 | Services import `@database/*` — no other layer may | Single point of DB access; enforced by ESLint boundaries |
 | No business logic in tRPC routers — delegate to the service | Routers are thin: validate input, call service, return result |
+| List queries that need related data use Drizzle's relational query API — `db.query.contacts.findMany({ with: { assignedUser: true } })` — never per-row follow-up queries | Avoids N+1. Per-request memoization within a single Service call is the only allowed in-process cache (pure-function carve-out from Law #2). |
 
 ### Service class pattern
 
 ```ts
 // EXAMPLE — replace Contact with your domain
 // packages/features/src/contacts/contact.service.ts
-import type { DTO, PAGINATED_DTO }    from "@core/dto";
-import { DTO_CODE, PAGINATED }        from "@core/dto";
-import { ok, created, notFound, serverError, okPaginated } from "@core/dto/helpers";
+import type { DTO, Paginated }        from "@core/dto";
+import { DTO_CODE }                   from "@core/dto";
+import { ok, created, notFound, serverError, okPaginated, serverErrorPaginated } from "@core/dto/helpers";
 // [TARGET] @repo/models/crm/contacts — [CURRENT] use the path below until packages/models exists
 import type { ParsedContact, CreateContactDTO, ContactQueryDTO }
                                       from "@features/contacts/models/contacts.types";
@@ -1084,7 +1263,7 @@ export class ContactService {
   async getAll(
     query: ContactQueryDTO,
     user:  ParsedAuthenticatedCoreuser,
-  ): Promise<PAGINATED_DTO<ParsedContact>> {
+  ): Promise<DTO<Paginated<ParsedContact>>> {
     try {
       const page  = Math.max(1, query.page  ?? 1);
       const limit = Math.min(query.limit ?? 20, MAX_LIMIT);
@@ -1093,7 +1272,7 @@ export class ContactService {
       return okPaginated(rows, { currentPage: page, limit, total, totalPages: Math.ceil(total / limit) });
     } catch (err) {
       logger.error({ error: err, userId: user.id }, "ContactService.getAll failed");
-      return PAGINATED.UnhandledError("Failed to fetch contacts", DTO_CODE.INTERNAL_SERVER_ERROR, err);
+      return serverErrorPaginated("Failed to fetch contacts", err);
     }
   }
 
@@ -1350,6 +1529,11 @@ v2: keep `name`, add `first_name`. v3: delete `name`, update all consumers first
 
 Apps declare a range: `"@repo/models": "^2.x"`. The two-minor deprecation window means consumers have at least two minor releases to migrate before any field is deleted.
 
+### Required artefacts (`@repo/models` only)
+
+- `packages/models/README.md` — links to the § 9 deprecation flow; states the current major version and consumer expectations.
+- `packages/models/CHANGELOG.md` — append-only; one entry per published version. Format: `## 2.4.0 — 2026-05-14` followed by Added / Changed / Deprecated / Removed bullets. Required to land before any `version` bump in `package.json`.
+
 ### Checklist — adding a new DTO
 
 - [ ] Create `packages/models/src/<domain>/<feature>/`
@@ -1357,6 +1541,7 @@ Apps declare a range: `"@repo/models": "^2.x"`. The two-minor deprecation window
 - [ ] Write `<feature>.schema.ts` with `satisfies z.ZodType<T>`
 - [ ] Add branded primitive if new ID type needed
 - [ ] Export from domain index and package root `index.ts`
+- [ ] Record the change in `CHANGELOG.md` (Added / Changed / Deprecated)
 - [ ] `tsc --noEmit` — zero errors
 
 ### What does NOT belong in @repo/models
@@ -1382,7 +1567,7 @@ Apps declare a range: `"@repo/models": "^2.x"`. The two-minor deprecation window
 | 5 | 2025 | `as const` instead of `enum` | Enums compile to runtime objects; unions are erased | TS adds native const-enum |
 | 6 | 2025 | No `T` prefix on type aliases | Same reasoning as no `I` on interfaces | Never |
 | 7 | 2025 | pino-style logger (context first, message second) | Context-first is machine-parseable; string concat is not | Never |
-| 8 | 2025 | AbortSignal on every async method | Prevents memory leaks and zombie requests during navigation | React Concurrent becomes standard |
+| 8 | 2025 | AbortSignal forwarded through every async Repo/Presenter/Service method as `signal?: AbortSignal` | Prevents memory leaks and zombie requests during navigation; optional so callers without a lifecycle (scripts, server jobs) don't have to fabricate a controller | Superseded by Decision #28 (lifecycle ownership moved into hooks) |
 | 9 | 2025 | No optimistic UI on admin/internal surfaces | Complexity of rollback outweighs perceived benefit for internal tools | See Decision #23 (storefront exemption already made) |
 | 10 | 2026 | tRPC replaces manual REST typing | End-to-end type safety with zero manual type maintenance | Never |
 | 11 | 2026 | `@trpc/client` vanilla only, no `@trpc/react-query` | React Query adds caching — Law #2 | Never |
@@ -1402,6 +1587,39 @@ Apps declare a range: `"@repo/models": "^2.x"`. The two-minor deprecation window
 | 25 | 2026 | DTO helpers (`ok`, `created`, `notFound`, `serverError`, `okPaginated`) in `@core/dto/helpers` | Prevent diverging literal objects; enforce discriminated union shape automatically | Never |
 | 26 | 2026 | App-level `.env` must use `dotenv { override: true }` | Without it, root `.env` values silently win when both files define the same key | Never |
 | 27 | 2026 | `@repo/models` has independent semver with two-minor deprecation window | Apps pin to a range; breaking changes are always preceded by a deprecation minor | Never |
+| 28 | 2026 | Cancellation lifecycle owned by `usePresenterQuery` / `usePresenterMutation` / `useDebouncedPresenterCheck`; Repos/Presenters/Services accept `signal?: AbortSignal` (optional); direct `new AbortController()` restricted to four files (ESLint-enforced) | Required `signal` forced callers to fabricate throwaway controllers (the banned `new AbortController().signal` inline pattern) and lacked race-condition guards. Hooks centralize lifecycle, add `signal.aborted` checks before `setState`, and reduce callsite boilerplate to zero | Bun/browser drops `AbortSignal.any()` / `AbortSignal.timeout()` support, or React replaces the effect-cleanup model |
+| 29 | 2026 | SEO is a first-class concern for storefront surfaces; admin surfaces enforce `X-Robots-Tag: noindex` in routing middleware; CWV budgets gate storefront PRs (LCP ≤ 2.5s, INP ≤ 200ms, CLS ≤ 0.10 at P75 mobile) | Search visibility drives storefront conversions, so SEO can't be retrofitted; admin must never leak into search results; CWV regressions compound silently without a CI gate | Storefront SEO ceases to be a revenue driver, or Google replaces CWV |
+| 30 | 2026 | Single envelope `DTO<T>` everywhere; lists return `DTO<Paginated<T>>` with `items + currentPage/limit/total/totalPages` nested inside `data`. Legacy `PAGINATED_DTO<T>` (flat pagination fields, separate envelope) is deprecated and being removed (§ 11 backlog) | Two envelopes (`DTO<T>` and `PAGINATED_DTO<T>`) duplicated narrowing logic at every callsite and required a separate `PAGINATED.*` builder family. Collapsing to one envelope plus a `Paginated<T>` payload type means one narrowing pattern, one helper family, and uniform error handling. Trade-off: one extra dot at the callsite (`dto.data.items` vs `dto.data`, `dto.data.currentPage` vs `dto.currentPage`) — accepted | A future envelope shape is forced by an external protocol (e.g. JSON:API), or list responses need first-class non-pagination meta the envelope can't host |
+| 28 | 2026 | Anaemic domain models — DTOs are pure data; behaviour lives in Services and Utils | Most domains are CRUD. Rich-domain patterns (DDD aggregates, value objects with invariants) would inflate the type layer without payoff. Invariant-heavy domains (payments, inventory) MAY introduce value-object types *inside their own service folder*, but those types do not travel through `@repo/models` | Domains with deep invariants outgrow CRUD ergonomics |
+| 29 | 2026 | Services accept Drizzle's `db` directly — no `DataSource` abstraction layer | One DB engine for the foreseeable future. Abstraction would buy theoretical portability at the cost of harder Service unit tests. Service tests use a real Postgres test schema or a fake at the Service interface level, not at the DB level | Multi-engine support becomes a real product requirement |
+| 30 | 2026 | No React Hook Form — raw `useState` + `Utils.validate` for form state | Admin forms are short (5–15 fields); the helper layer plus shared `Generic*` inputs covers them. RHF is **not** banned by Law #2 (form state ≠ server state) — it may be revisited per-app when a single form exceeds ~20 fields or needs deeply nested arrays | A form-heavy product surface (onboarding wizard, multi-step flow) appears |
+| 31 | 2026 | DELETE returns 200 with `DTO<null>` body — never 204 No Content | Law #4 mandates a DTO envelope on every response; 204 forbids a body and would force every client to branch on status code. Cost: one extra string per DELETE response | Never |
+| 32 | 2026 | Pagination fields are **flat** on the response envelope (`currentPage`, `limit`, `total`, `totalPages`) — not nested under `meta` | Discriminated-union narrowing (`success === true` ⇒ `data: T[]`) works field-by-field; nesting `meta` would force a separate union type for the metadata object | Never |
+
+---
+
+## § 10a Open Decisions
+
+Every `[DECIDE]` marker elsewhere in this document is tracked here. Each row names an owner, a target decision date, and the cost of letting it slide. **Untracked `[DECIDE]` markers are a doc bug — file a PR moving them into this table.**
+
+| # | Topic | Section | Owner | Decide by | Cost of delay |
+|---|-------|---------|-------|-----------|---------------|
+| D-1 | DTO migration timeline (Phase 1/2/3 rollout) | § 14 | core team | 2026-06-01 | Two DTO shapes coexist; every new file picks one inconsistently |
+| D-2 | Service-to-service composition — A (services call services) vs B (Workflow class) | § 15 | core team | 2026-06-15 | Cross-domain services accumulate ad-hoc; refactoring grows harder |
+| D-3 | Tenant column name — default `tenant_id` | § 16 | platform | 2026-05-30 | Every new domain table guesses; rename later is a coordinated migration |
+| D-4 | Failed-job visibility — A (dead-letter + alert) vs B (status column on record) | § 18 | platform | 2026-06-30 | Failures invisible to product; oncall noise |
+| D-5 | tRPC + REST deprecation window (default 90 days) | § 19 | per-app teams | 2026-06-01 | Mobile clients pin to dead procedures |
+| D-6 | Deletion semantics — soft-delete default, hard-delete exceptions | § 23 | per-app teams | 2026-05-30 | Tables disagree; recovery flows can't be written |
+| D-7 | `preferred_timezone` on user record (now or later?) | § 24 | product | 2026-Q3 | Display TZ is browser-only until decided |
+| D-8 | Rounding mode for money — banker's vs floor/ceil/standard | § 25 | finance + core | 2026-05-30 | Tax/discount lines diverge across services |
+| D-9 | Per-app pagination strategy — offset vs cursor | § 26 | per-app teams | per feature | Lists ≥100k rows degrade silently |
+| D-10 | Server Component data path per app — direct Service vs fetch-to-API | § 27 | per-app teams | 2026-06-15 | Inconsistent SSR latency story; codepath drifts |
+| D-11 | CI pipeline confirmation — Turborepo cache, real-DB integration tests | § 29 | platform | 2026-05-20 | CI gaps surface as production regressions |
+| D-12 | Deployment platform & promotion flow | § 30 | platform | 2026-06-01 | Each app rolls its own; rollback is manual |
+| D-13 | Telemetry vendor — Sentry / OTLP / Honeycomb / Datadog | § 31, § 31a | platform | 2026-05-30 | No metrics dashboards; SLOs cannot be measured |
+| D-14 | Idempotency conflict policy — wait vs 409 on duplicate in-flight | § 17a | platform | 2026-06-15 | Inconsistent payment retry behaviour across endpoints |
+
+Update this table whenever an entry is decided (move it to § 10 with a recorded year and rationale; delete the row here).
 
 ---
 
@@ -1418,7 +1636,12 @@ Apps declare a range: `"@repo/models": "^2.x"`. The two-minor deprecation window
 | `@trpc/server` not in API apps | `bun add @trpc/server --filter @repo/<api-app>` (after `@repo/trpc` exists) | High |
 | `@trpc/client` not in Next.js apps | `bun add @trpc/client --filter @repo/<frontend-app>` | High |
 | `export enum Status` in `@features/shared/types` | `as const` + union | Medium |
-| Methods missing `signal: AbortSignal` | Add signal param | Medium |
+| Methods missing `signal: AbortSignal` | Add `signal?: AbortSignal` param (optional — Decision #28) | Medium |
+| Required `signal: AbortSignal` on existing Repo/Presenter/Service methods | Convert to `signal?: AbortSignal` (Decision #28) | High |
+| Inline `new AbortController()` at callsites (page/form/test) | Replace with `usePresenterQuery` / `usePresenterMutation` / `useDebouncedPresenterCheck`, or `AbortSignal.timeout()` / `AbortSignal.abort()` | High |
+| Method signatures returning `PAGINATED_DTO<T>` | Change to `DTO<Paginated<T>>` (Decision #30); update callers from `dto.data` + `dto.currentPage` to `dto.data.items` + `dto.data.currentPage` | High |
+| `PAGINATED.Success(...)` / `PAGINATED.UnhandledError(...)` / `PAGINATED.HandledError(...)` callsites | Replace with `okPaginated(items, meta)` / `serverErrorPaginated(message, error?)` / `notFoundPaginated(message, error?)` helpers (Decision #30) | High |
+| `import type { PAGINATED_DTO } from "@core/dto"` | Replace with `import type { Paginated } from "@core/dto"`; remove `PAGINATED_DTO` from the public surface once no callers reference it | Medium |
 | Direct `console.log` calls | `logger.info(...)` | Medium |
 | `index.ts` barrel files inside `lib/<feature>/` | Delete; update importers to direct paths | Medium |
 | Hand-rolled `{ success: false, data: null, ... }` literals in Services | Replace with `serverError()`, `notFound()`, etc. from `@core/dto/helpers` | Medium |
@@ -1519,6 +1742,8 @@ src/lib/
     └── __tests__/
         └── <feature>.trpc.repo.test.ts
 ```
+
+> **Cancellation primitives** (Decision #28) live in the shared package and are imported as `@repo/ui-next/hooks/use-presenter-query` etc. — not duplicated per-app. See § 7c for the file list and ESLint allowlist.
 
 #### Feature folder rules
 
@@ -1848,56 +2073,58 @@ export default function Page() {
 import { useState, useEffect }              from "react";
 import { useTranslations }                  from "next-intl";
 import { PresenterProvider }                from "@/lib/PresenterProvider";
+import { usePresenterQuery }                from "@repo/ui-next/hooks/use-presenter-query";
+import { usePresenterMutation }             from "@repo/ui-next/hooks/use-presenter-mutation";
 import { GenericTable }                     from "@/components/generic/GenericTable";
 import { GenericConfirmDialog }             from "@/components/generic/GenericConfirmDialog";
 import { TableSearchBar }                   from "@/components/generic/TableSearchBar";
 import { showSuccessToast, showErrorToast } from "@/lib/toast";
 import { ContactUtils }                     from "@/lib/contacts/utils/contact.utils";
 import type { ParsedContactListing }        from "@features/contacts/models/contacts.types";
+import type { Paginated }                   from "@core/dto";
 
 const COLUMNS = ContactUtils.COLUMNS;
 
 export default function ContactsView() {
-  const t                             = useTranslations("contacts");
-  const [rows,       setRows]       = useState<ParsedContactListing[]>([]);
-  const [loading,    setLoading]    = useState(true);
+  const t = useTranslations("contacts");
+
+  // Fetch — hook owns the AbortController. Aborts on unmount and on deps change.
+  // List endpoints return DTO<Paginated<T>>, so the hook's `data` is `Paginated<T> | null`.
+  const { data: page, loading, error, refetch } = usePresenterQuery<Paginated<ParsedContactListing>>(
+    signal => PresenterProvider.contactPresenter.getAll({}, signal),
+    [],
+  );
+
+  // Delete — hook aborts any previous in-flight delete when re-run.
+  const deleteMutation = usePresenterMutation<number, null>(
+    (id, signal) => PresenterProvider.contactPresenter.onDelete(id, signal),
+  );
+
   const [deleteId,   setDeleteId]   = useState<number | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
 
-  useEffect(() => {
-    const ctrl = new AbortController();
-    PresenterProvider.contactPresenter
-      .getAll({}, ctrl.signal)
-      .then(dto => {
-        if (!dto.success) { showErrorToast(dto.message); return; }
-        setRows(dto.data);  // discriminated union: data is T[] here, never null
-      })
-      .finally(() => setLoading(false));
-    return () => ctrl.abort();
-  }, []);
+  useEffect(() => { if (error) showErrorToast(error); }, [error]);
 
   return (
     <>
       <TableSearchBar filters={ContactUtils.STATUS_FILTERS} />
       <GenericTable
-        rows={rows}
+        rows={page?.items ?? []}
         columns={COLUMNS}
         loading={loading}
+        pagination={page ? { currentPage: page.currentPage, totalPages: page.totalPages } : undefined}
         onDelete={(id) => { setDeleteId(id); setDeleteOpen(true); }}
       />
       <GenericConfirmDialog
         open={deleteOpen}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteId === null) return;
-          const ctrl = new AbortController();
-          PresenterProvider.contactPresenter
-            .onDelete(deleteId, ctrl.signal)
-            .then(dto => {
-              if (!dto.success) { showErrorToast(dto.message); return; }
-              showSuccessToast(t("deleted"));  // translation key
-              setRows(rows.filter(r => r.id !== deleteId));
-              setDeleteOpen(false);
-            });
+          const dto = await deleteMutation.run(deleteId);
+          if (!dto) return;                                       // aborted
+          if (!dto.success) { showErrorToast(dto.message); return; }
+          showSuccessToast(t("deleted"));                         // translation key
+          setDeleteOpen(false);
+          refetch();
         }}
         onCancel={() => setDeleteOpen(false)}
       />
@@ -1912,46 +2139,46 @@ export default function ContactsView() {
 // EXAMPLE — replace Contact/contacts with your domain
 // app/<feature>/_form.tsx
 "use client";
-import { useState, useEffect, useRef }      from "react";
-import { useRouter }                        from "next/navigation";
-import { useTranslations }                  from "next-intl";
-import { PresenterProvider }                from "@/lib/PresenterProvider";
-import { GenericInput }                     from "@/components/generic/GenericInput";
-import { GenericSelect }                    from "@/components/generic/GenericSelect";
-import { GenericButton }                    from "@/components/generic/GenericButton";
-import { showSuccessToast, showErrorToast } from "@/lib/toast";
-import { ContactUtils }                     from "@/lib/contacts/utils/contact.utils";
+import { useState }                          from "react";
+import { useRouter }                         from "next/navigation";
+import { useTranslations }                   from "next-intl";
+import { PresenterProvider }                 from "@/lib/PresenterProvider";
+import { usePresenterMutation }              from "@repo/ui-next/hooks/use-presenter-mutation";
+import { GenericInput }                      from "@/components/generic/GenericInput";
+import { GenericSelect }                     from "@/components/generic/GenericSelect";
+import { GenericButton }                     from "@/components/generic/GenericButton";
+import { showSuccessToast, showErrorToast }  from "@/lib/toast";
+import { ContactUtils }                      from "@/lib/contacts/utils/contact.utils";
 import type { ParsedContact, ContactFormState } from "@features/contacts/models/contacts.types";
 
 export default function ContactForm({ initial }: { initial?: ParsedContact }) {
-  const router        = useRouter();
-  const t             = useTranslations("contacts");
-  const submitCtrlRef = useRef<AbortController | null>(null);
-  // useRef (not useState) so aborting on unmount never triggers a re-render
-  useEffect(() => () => { submitCtrlRef.current?.abort(); }, []);
+  const router = useRouter();
+  const t      = useTranslations("contacts");
+
+  // Hook owns the AbortController; aborts on unmount and aborts any previous submit on re-run.
+  const submit = usePresenterMutation<ContactFormState, ParsedContact>(
+    (body, signal) => initial
+      ? PresenterProvider.contactPresenter.onUpdate(initial.id, body, signal)
+      : PresenterProvider.contactPresenter.onSubmit(body, signal),
+  );
 
   const [form,   setForm]   = useState<ContactFormState>(ContactUtils.toFormDefaults(initial));
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
+
+  async function onSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const errs = ContactUtils.validate(form);
+    if (Object.keys(errs).length) { setErrors(errs); return; }
+
+    const dto = await submit.run(form);
+    if (!dto) return;                                       // aborted (unmount or re-submit)
+    if (!dto.success) { showErrorToast(dto.message); return; }
+    showSuccessToast(t(initial ? "updated" : "created"));   // translation key
+    router.push("/contacts");
+  }
 
   return (
-    <form onSubmit={(e) => {
-      e.preventDefault();
-      const errs = ContactUtils.validate(form);
-      if (Object.keys(errs).length) { setErrors(errs); return; }
-      setSaving(true);
-      submitCtrlRef.current?.abort();
-      const ctrl = new AbortController();
-      submitCtrlRef.current = ctrl;
-      const call = initial
-        ? PresenterProvider.contactPresenter.onUpdate(initial.id, form, ctrl.signal)
-        : PresenterProvider.contactPresenter.onSubmit(form, ctrl.signal);
-      call.then(dto => {
-        if (!dto.success) { showErrorToast(dto.message); return; }
-        showSuccessToast(t(initial ? "updated" : "created"));  // translation key
-        router.push("/contacts");
-      }).finally(() => setSaving(false));
-    }}>
+    <form onSubmit={onSubmit}>
       <GenericInput
         label="First name"
         value={form.first_name}
@@ -1970,7 +2197,7 @@ export default function ContactForm({ initial }: { initial?: ParsedContact }) {
         options={ContactUtils.STATUS_FILTERS.filter(f => f.value)}
         onChange={(v) => setForm({ ...form, status: v })}
       />
-      <GenericButton type="submit" loading={saving}>Save</GenericButton>
+      <GenericButton type="submit" loading={submit.loading}>Save</GenericButton>
     </form>
   );
 }
@@ -1980,7 +2207,16 @@ export default function ContactForm({ initial }: { initial?: ParsedContact }) {
 
 ### § 12.1 Testing
 
-**Test runner:** Bun's built-in test runner (`bun test`). No Jest, no Vitest.
+**Test runners (split by file type):**
+
+| What to test | Runner | Reason |
+|--------------|--------|--------|
+| Pure TS (Utils, Repos, Presenters, Services, schemas) | `bun test` | Fastest; matches the production runtime |
+| React components (`.tsx`) | `vitest` + `@testing-library/react` + `happy-dom` | `bun:test`'s DOM integration is still fragile as of Bun 1.1; vitest is the pragmatic pick for component tests |
+| End-to-end flows | `playwright` | Headless, scriptable, cross-browser |
+| Accessibility | `axe-core` via `@axe-core/playwright` or `vitest-axe` | See § 28 — required for every `Generic*` component and every route-level e2e |
+
+The blanket "no Jest, no Vitest" rule does not apply to `.tsx` files — those use vitest. Everything else uses `bun test`.
 
 | What to test | How |
 |--------------|-----|
@@ -2002,12 +2238,13 @@ import type { ParsedContact, CreateContactDTO, ContactQueryDTO }
 const mockContact: ParsedContact = { id: 1, first_name: "Ada", last_name: "Lovelace", email: "ada@example.com", status: "active", created_at: "2026-01-01T00:00:00Z" };
 
 export class ContactFakeRepo implements ContactRepo {
-  getAll  = async (_q: ContactQueryDTO, _s: AbortSignal) =>
+  // Returns DTO<Paginated<ParsedContact>> — okPaginated wraps items + meta into `data`.
+  getAll  = async (_q: ContactQueryDTO, _s?: AbortSignal) =>
     okPaginated([mockContact], { currentPage: 1, limit: 20, total: 1, totalPages: 1 });
-  getById = async (_id: number, _s: AbortSignal) => ok(mockContact);
-  create  = async (_b: CreateContactDTO, _s: AbortSignal) => created(mockContact);
-  update  = async (_id: number, _b: Partial<CreateContactDTO>, _s: AbortSignal) => ok(mockContact);
-  remove  = async (_id: number, _s: AbortSignal) => ok(null as null);
+  getById = async (_id: number, _s?: AbortSignal) => ok(mockContact);
+  create  = async (_b: CreateContactDTO, _s?: AbortSignal) => created(mockContact);
+  update  = async (_id: number, _b: Partial<CreateContactDTO>, _s?: AbortSignal) => ok(mockContact);
+  remove  = async (_id: number, _s?: AbortSignal) => ok<null>(null);
 }
 ```
 
@@ -2024,18 +2261,25 @@ import { ContactFakeRepo }          from "../repositories/contact.fake.repo";
 describe("ContactHttpPresenter", () => {
   const repo      = new ContactFakeRepo();
   const presenter = new ContactHttpPresenter(repo);
-  const signal    = new AbortController().signal;
 
   it("getAll delegates to repo and returns paginated DTO", async () => {
-    const dto = await presenter.getAll({}, signal);
+    const dto = await presenter.getAll({});            // signal omitted — not needed in tests
     expect(dto.success).toBe(true);
-    if (dto.success) expect(dto.data.length).toBeGreaterThanOrEqual(0);
+    // dto.data is Paginated<ParsedContact> on success — items live under data.items
+    if (dto.success) expect(dto.data.items.length).toBeGreaterThanOrEqual(0);
   });
 
   it("onSubmit delegates to repo.create", async () => {
     const body: CreateContactDTO = { first_name: "Ada", last_name: "", email: "ada@example.com", status: "active" };
-    const dto = await presenter.onSubmit(body, signal);
+    const dto = await presenter.onSubmit(body);
     expect(dto.success).toBe(true);
+  });
+
+  it("respects an already-aborted signal", async () => {
+    // Use the static factory — never `new AbortController().signal` inline (Decision #28)
+    const dto = await presenter.getAll({}, AbortSignal.abort());
+    // Fake repos ignore the signal; real TRPC repos return a FailedDTO via trpcErr.
+    expect(dto).toBeDefined();
   });
 });
 ```
@@ -2070,54 +2314,91 @@ return <GenericTable rows={rows} columns={COLUMNS} ... />;
 
 ### § 12.3 Async Validation
 
-For fields that require server-side checking (e.g. email uniqueness), add a `validateAsync` static method to the feature's Utils class:
+For fields that require server-side checking (e.g. email uniqueness), use `useDebouncedPresenterCheck` (§ 7c). The hook owns debounce timing, abort on re-type, and the `validating` state — pages contain no manual `setTimeout` / `AbortController` wiring.
+
+Rules:
+- **Debounce** on-blur async check by **300ms** (default — pass a second arg to override).
+- **Abort on re-type**: hook aborts the previous in-flight call automatically.
+- **Re-validate on submit**: call `runImmediate(args)` from the hook to bypass debounce; never skip async validation on the final submit.
+- **Show "checking..." state**: bind the input's "loading" hint to the hook's `validating` flag.
+- Async validators return translation keys (e.g. `"validation.emailTaken"`) — not raw English strings (see § 13).
 
 ```ts
-// EXAMPLE — replace Contact with your domain
+// EXAMPLE — feature Utils only contains pure mapping; no debounce/abort logic
 // lib/<feature>/utils/<feature>.utils.ts
-static async validateAsync(
-  form:      FeatureFormState,
-  presenter: FeaturePresenter,
-  signal:    AbortSignal,
-): Promise<Record<string, string>> {
-  const syncErrors = FeatureUtils.validate(form);
-  if (Object.keys(syncErrors).length) return syncErrors;
-
-  // Call the async-check method defined on the Presenter (e.g. checkEmailAvailable)
-  const dto = await presenter.checkEmailAvailable(form.email, signal);
-  if (!dto.success) return { _form: dto.message };
+static mapEmailCheck(dto: DTO<{ available: boolean }>): Record<string, string> {
+  if (!dto.success)        return { _form: dto.message };
   if (!dto.data.available) return { email: "validation.emailTaken" };
   return {};
 }
 ```
 
-Rules:
-- **Debounce** each on-blur async check by **300ms** (use `setTimeout`/`clearTimeout` — no library needed).
-- **Abort on re-type**: pass a fresh `AbortSignal` each time; cancel the previous call.
-- **Re-validate on submit**: never skip async validation on the final submit call.
-- **Show "checking..." state**: set a `validating` boolean while the async call is in-flight.
-- Async validators return translation keys (e.g. `"validation.emailTaken"`) — not raw English strings (see § 13).
-
-**Debounce + abort wiring in `_form.tsx`:**
+**Debounced check + submit-time bypass in `_form.tsx`:**
 
 ```tsx
-const asyncCtrlRef  = useRef<AbortController | null>(null);
-const debounceRef   = useRef<ReturnType<typeof setTimeout> | null>(null);
-const [validating, setValidating] = useState(false);
+import { useDebouncedPresenterCheck } from "@repo/ui-next/hooks/use-debounced-presenter-check";
 
-const handleEmailBlur = () => {
-  if (debounceRef.current) clearTimeout(debounceRef.current);
-  asyncCtrlRef.current?.abort();
-  debounceRef.current = setTimeout(async () => {
-    const ctrl = new AbortController();
-    asyncCtrlRef.current = ctrl;
-    setValidating(true);
-    const errs = await FeatureUtils.validateAsync(form, PresenterProvider.featurePresenter, ctrl.signal);
-    setValidating(false);
-    if (!ctrl.signal.aborted) setErrors(errs);
-  }, 300);
-};
+const emailCheck = useDebouncedPresenterCheck(
+  (email: string, signal) => PresenterProvider.contactPresenter.checkEmailAvailable(email, signal),
+  300,
+);
+
+// On blur — debounced, abortable, race-safe
+async function handleEmailBlur() {
+  const dto = await emailCheck.check(form.email);
+  if (!dto) return;                                            // aborted by next keystroke
+  setErrors(prev => ({ ...prev, ...ContactUtils.mapEmailCheck(dto) }));
+}
+
+// On submit — bypass debounce, never skip async validation
+async function onSubmit(e: React.FormEvent) {
+  e.preventDefault();
+  const dto = await emailCheck.runImmediate(form.email);
+  const asyncErrs = ContactUtils.mapEmailCheck(dto);
+  if (Object.keys(asyncErrs).length) { setErrors(asyncErrs); return; }
+  // …proceed with submit mutation
+}
 ```
+
+---
+
+### § 12.4 Why `useEffect` Everywhere?
+
+Banning React Query, SWR, and `@trpc/react-query` (Decision #11, Law #2 as clarified in § 2) means every `_view.tsx` runs its own `useEffect` + `AbortController` lifecycle. We accept that cost — and reduce it to **zero callsite boilerplate** with the three lifecycle hooks defined in § 7c:
+
+| Need | Hook | Notes |
+|------|------|-------|
+| List / detail fetch | `usePresenterQuery(fn, deps, opts?)` | Returns `{ data, error, loading, refetch }`; unwraps `DTO<T>` (for lists `T` is `Paginated<U>` — read items via `data?.items`); aborts on unmount and on deps change; checks `signal.aborted` before `setState` (race-safe); supports `enabled` and `timeoutMs` options |
+| Form submit / destructive action | `usePresenterMutation(fn)` | Returns `{ run, cancel, loading }`; aborts previous in-flight call on re-run; `run()` returns `null` if aborted, else the `DTO<T>` |
+| Async validation | `useDebouncedPresenterCheck(fn, ms)` | Returns `{ check, runImmediate, validating }`; debounce + abort-on-retype; `runImmediate` bypasses debounce for submit-time |
+
+Rules:
+- The hooks **do NOT cache** between mounts — unmount throws the data away, next mount refetches. Re-mount-on-navigate is the desired behaviour, not a bug (Law #2).
+- For *infrequently changing* data (permission lists, lookup tables), prefer fetching once in a Server Component (§ 12.5) and passing it as a prop.
+- Mutations use `usePresenterMutation` — never imperative `.then` chains with manually constructed `AbortController`s (Decision #28).
+- Callsites never write `new AbortController()` — ESLint-enforced.
+
+### § 12.5 Server Component Preference
+
+For page-level data, the preferred path is **Server Component → Service → DB** (§ 27), not client `useEffect`. Reach for client fetching only when:
+
+- The data depends on browser-only state (filter chips not in URL params).
+- The data is owned by another origin and CORS forbids server-to-server fetching.
+- The view needs to refetch on a user action (filter change, sort), and a full route reload is too heavy.
+
+### § 12.6 Long Lists & Virtualization
+
+`GenericTable<T>` paginates first. When pagination is insufficient (spreadsheet edits, infinite scroll, ≥1000 rendered rows), use **`@tanstack/react-virtual`** as the rendering layer beneath the table. Wrap behind a `GenericVirtualTable<T>` so consumers don't reach for the library directly. Do not introduce a second table primitive without a § 10 decision.
+
+### § 12.7 ThemeProvider — Re-render Containment
+
+Because every `Generic*` component subscribes to `ThemeProvider`, a naïve `useState`-backed context re-renders the entire tree on `setTheme`. Mitigations, in preference order:
+
+1. **Push theme to `data-theme` + CSS variables.** No React re-render — the browser repaints from CSS. Preferred when theme changes only colour/spacing tokens.
+2. **Split the context** into `ThemeContext` (read) and `ThemeSetterContext` (write), so non-setter consumers don't re-render on `setTheme`.
+3. **Memoize the context value** (`useMemo(() => ({ theme, setTheme }), [theme])`) so referential equality holds across renders that don't change the theme.
+
+For a system-toggle that fires once per page lifetime, the default `useState` is fine.
 
 ---
 
@@ -2129,7 +2410,7 @@ Used for features not yet migrated to tRPC.
 // lib/api/client.ts
 export const api = {
   get:    <T>(url: string, opts?: FetchOptions) => Promise<DTO<T>>,
-  list:   <T>(url: string, opts?: FetchOptions) => Promise<PAGINATED_DTO<T>>,
+  list:   <T>(url: string, opts?: FetchOptions) => Promise<DTO<Paginated<T>>>,
   post:   <T>(url: string, body: unknown, opts?: FetchOptions) => Promise<DTO<T>>,
   put:    <T>(url: string, body: unknown, opts?: FetchOptions) => Promise<DTO<T>>,
   patch:  <T>(url: string, body: unknown, opts?: FetchOptions) => Promise<DTO<T>>,
@@ -2219,11 +2500,31 @@ export default tseslint.config(
       "no-restricted-syntax": [
         "error",
         { selector: "TSEnumDeclaration", message: "Use 'as const' + union type instead of enum." },
+        {
+          selector: "NewExpression[callee.name='AbortController']",
+          message: "Construct AbortController only inside the four canonical files (§ 7c, Decision #28). Use usePresenterQuery / usePresenterMutation / useDebouncedPresenterCheck, or AbortSignal.timeout()/abort()/any() instead.",
+        },
       ],
       "no-console": "error",
       "no-restricted-imports": [
         "error",
         { patterns: [{ regex: "^\\.\\./\\.\\./", message: "Use a path alias instead of ../../" }] },
+      ],
+    },
+  },
+  {
+    // Exempt the four canonical cancellation files from the AbortController ban (§ 7c).
+    // They live in @repo/ui-next so every Next.js app shares one implementation.
+    files: [
+      "**/packages/ui-next/src/hooks/cancellable.ts",
+      "**/packages/ui-next/src/hooks/use-presenter-query.ts",
+      "**/packages/ui-next/src/hooks/use-presenter-mutation.ts",
+      "**/packages/ui-next/src/hooks/use-debounced-presenter-check.ts",
+    ],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        { selector: "TSEnumDeclaration", message: "Use 'as const' + union type instead of enum." },
       ],
     },
   },
@@ -2248,24 +2549,23 @@ export default tseslint.config(
 
 ### Effects, Async & Abort
 
+Components do not write `useEffect + AbortController` by hand. Use the lifecycle hooks from § 7c.
+
 ```tsx
-// EXAMPLE — replace featurePresenter with your presenter getter
-useEffect(() => {
-  const controller = new AbortController();
-  PresenterProvider.featurePresenter
-    .getAll({}, controller.signal)
-    .then(dto => {
-      if (!dto.success) { setError(dto.message); return; }
-      setData(dto.data);
-    });
-  return () => controller.abort();
-}, []);
+// EXAMPLE — replace featurePresenter / ParsedFeature with your domain
+import { usePresenterQuery } from "@repo/ui-next/hooks/use-presenter-query";
+
+const { data, error, loading } = usePresenterQuery<ParsedFeature[]>(
+  signal => PresenterProvider.featurePresenter.getAll({}, signal),
+  [],
+);
 ```
 
-- Every `useEffect` with async work creates an `AbortController`
-- Cleanup MUST call `controller.abort()`
-- Check `dto.success` before accessing `dto.data`
-- Never `await` inside `useEffect` — use `.then()`
+- The hook owns the `AbortController` — never construct one at the callsite (Decision #28).
+- The hook unwraps the `DTO<T>` envelope (for paginated calls `T` is `Paginated<U>` — read items via `data?.items`), surfacing `data` (non-null on success) and `error` (the `dto.message` on failure).
+- The hook guards `setState` with `signal.aborted` — late responses after unmount or deps-change never overwrite fresh state.
+- For one-shot mutations use `usePresenterMutation` (§ 7c). For debounced async checks use `useDebouncedPresenterCheck` (§ 12.3).
+- The only constructs allowed in a `useEffect` for cancellation: `AbortSignal.timeout(ms)`, `AbortSignal.abort()`, `AbortSignal.any([...])`. Nothing else.
 
 ---
 
@@ -2324,6 +2624,626 @@ const t = useTranslations("<feature>");
 | `"First name is required"` directly in Utils | `"validation.required"` key |
 | Hardcoded English in `<GenericAlert message="...">` | `t("someKey")` |
 | Server error message strings returned from Services to the **UI** | Translation keys; map to display strings in the Presenter or component — see § 11 backlog |
+
+---
+
+## § 13a SEO & Indexability
+
+SEO is a **storefront-only** concern. Admin and internal surfaces (CRM, ERP, theme-studio) MUST NOT be indexable. This section sets the per-surface rules and the canonical Next.js patterns.
+
+### Scope — who indexes what
+
+| Surface | Indexable? | Enforcement |
+|---------|-----------|-------------|
+| Public storefront (`apps/<storefront>`) | **Yes** — every public page | Metadata API + JSON-LD + `sitemap.ts` + canonical URLs |
+| Admin web apps (`crm-web`, `erp-web`, `theme-studio`, etc.) | **No** | `X-Robots-Tag: noindex, nofollow` header set in routing middleware on every response |
+| API apps (`*-api`) | **No** | JSON endpoints — no relevance |
+| Login / auth / no-permission pages on the storefront | **No** | Per-route `metadata.robots = { index: false }` |
+| Storefront preview / staging deployments | **No** | `X-Robots-Tag: noindex` keyed off `process.env.VERCEL_ENV !== "production"` |
+
+### Metadata API — the only way to set page metadata
+
+Use Next.js's built-in metadata API. **No `<Head>` tags, no `react-helmet`, no manual `<meta>` injection.**
+
+```ts
+// EXAMPLE — apps/<storefront>/src/app/products/[slug]/page.tsx
+import type { Metadata } from "next";
+import { ServiceProvider } from "@providers/ServiceProvider";
+
+// Next.js 15+: `params` is a Promise — await it before reading.
+export async function generateMetadata(
+  { params }: { params: Promise<{ slug: string }> },
+): Promise<Metadata> {
+  const { slug } = await params;
+  const dto = await ServiceProvider.productService.getBySlug(slug);
+  if (!dto.success) return { title: "Not found", robots: { index: false } };
+
+  const p = dto.data;
+  return {
+    title:       p.seo_title       ?? p.name,
+    description: p.seo_description ?? p.short_description,
+    alternates:  { canonical: `/products/${p.slug}` },
+    openGraph: {
+      title:       p.name,
+      description: p.short_description,
+      images:      [{ url: p.primary_image_url, width: 1200, height: 630, alt: p.name }],
+      type:        "website",      // product pages set this to "product" — see Extended Open Graph below
+    },
+    twitter: { card: "summary_large_image", title: p.name, description: p.short_description },
+    robots:  { index: p.status === "active", follow: true },
+  };
+}
+```
+
+Rules:
+- **Storefront page metadata is derived from server data** (`Service` direct, per § 27). Never hardcode product titles or descriptions in the page file.
+- **Title length:** 50–60 chars. Truncate at the Service layer with a `seo_title` column, not in the component.
+- **Description length:** 140–160 chars. Same column rule.
+- **Canonical URLs are mandatory** on every indexable page — even when the URL has no query params. Set via `alternates.canonical` as an **absolute path** (Next.js resolves against `metadataBase`).
+- **`metadataBase`** is set once in `app/layout.tsx` to the production origin (read from env). Preview environments override to their own URL.
+
+### Root layout metadata
+
+```ts
+// apps/<storefront>/src/app/layout.tsx
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://example.com"),
+  title:       { default: "Example Store", template: "%s | Example Store" },
+  description: "Default store description (overridden per page).",
+  applicationName: "Example Store",
+  formatDetection: { telephone: false, address: false, email: false },
+  openGraph:   { siteName: "Example Store", type: "website", locale: "en_IN" },
+  twitter:     { card: "summary_large_image", site: "@examplestore" },
+};
+```
+
+### Structured data (JSON-LD)
+
+Every indexable page emits structured data appropriate to its type. Use **JSON-LD** (`application/ld+json`), never microdata.
+
+**One helper component, used everywhere:**
+
+```tsx
+// EXAMPLE — apps/<storefront>/src/components/seo/JsonLd.tsx
+export function JsonLd({ data }: { data: object }) {
+  // Escapes:
+  //   <         → <  (prevents </script> injection from any string field)
+  //   U+2028    →   (LINE SEPARATOR — breaks JSON parsers when unescaped)
+  //   U+2029    →   (PARAGRAPH SEPARATOR — same)
+  // Last two matter when content comes from rich-text editors / CMS imports.
+  const safe = JSON.stringify(data)
+    .replace(/</g, "\\u003c")
+    .replace(//g, "\\u2028")
+    .replace(//g, "\\u2029");
+  return (
+    <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: safe }} />
+  );
+}
+```
+
+**Required structured-data types by page:**
+
+| Page | schema.org `@type` | Where it lives |
+|------|-------------------|----------------|
+| Root layout | `Organization` (logo, name, sameAs) | `app/layout.tsx` |
+| Product page | `Product` (with `offers`, `aggregateRating` if available) | `app/products/[slug]/page.tsx` |
+| Listing / category page | `ItemList` referencing the products on this page | `app/category/[slug]/page.tsx` |
+| Article / blog post | `Article` | `app/blog/[slug]/page.tsx` |
+| Any page with breadcrumbs | `BreadcrumbList` | rendered alongside the breadcrumb UI |
+| FAQ section | `FAQPage` | rendered alongside the FAQ UI |
+| Site search box | `WebSite` with `potentialAction: SearchAction` | root layout |
+
+**Required Next.js metadata files (auto-discovered):**
+
+| File | Purpose |
+|------|---------|
+| `app/manifest.ts` | PWA manifest — `name`, `short_name`, `start_url`, `display: "standalone"`, `theme_color`, `icons`. Required for Add-to-Home-Screen and influences mobile search appearance |
+| `app/icon.tsx` (or `app/icon.png` / `.ico`) | Favicon — auto-rendered into `<link rel="icon">`. Shown in browser tabs and Google SERP results |
+| `app/apple-icon.tsx` (or `.png`) | iOS home-screen icon (180×180) — Apple ignores the standard favicon |
+| `app/opengraph-image.png` | Brand-level static OG fallback — served when a route doesn't provide its own `opengraph-image.tsx` |
+| `app/twitter-image.png` | Optional Twitter-specific image; usually omit and reuse the OG image |
+| `app/robots.ts` | See "robots.ts and sitemap.ts" below |
+| `app/sitemap.ts` | See "robots.ts and sitemap.ts" below |
+
+**Product example:**
+
+```tsx
+<JsonLd data={{
+  "@context": "https://schema.org",
+  "@type":    "Product",
+  name:        p.name,
+  image:       [p.primary_image_url, ...p.gallery_urls],
+  description: p.short_description,
+  sku:         p.sku,
+  brand:       { "@type": "Brand", name: p.brand_name },
+  offers: {
+    "@type":         "Offer",
+    url:             `${process.env.NEXT_PUBLIC_SITE_URL}/products/${p.slug}`,
+    priceCurrency:   p.currency,
+    price:           (p.price_cents / 100).toFixed(2),
+    availability:    p.in_stock ? "https://schema.org/InStock" : "https://schema.org/OutOfStock",
+    itemCondition:   "https://schema.org/NewCondition",
+  },
+}} />
+```
+
+Rules:
+- **Build JSON-LD from the same `Parsed*` DTO** the page renders — drift between visible content and structured data is a Google penalty.
+- **Money** in JSON-LD is decimal-with-currency-code (e.g. `"1499.00"` + `"INR"`). Convert from § 25 `Cents` at the boundary; do **not** store decimals.
+- **Never duplicate** structured data — one block per `@type` per page. Combine into an array if multiple types are needed.
+
+### `robots.ts` and `sitemap.ts` — Next.js metadata files
+
+```ts
+// apps/<storefront>/src/app/robots.ts
+import type { MetadataRoute } from "next";
+
+export default function robots(): MetadataRoute.Robots {
+  const isProd = process.env.VERCEL_ENV === "production";
+  return {
+    rules: isProd
+      ? [{ userAgent: "*", allow: "/", disallow: ["/cart", "/checkout", "/account", "/api/"] }]
+      : [{ userAgent: "*", disallow: "/" }],            // block non-prod entirely
+    sitemap: `${process.env.NEXT_PUBLIC_SITE_URL}/sitemap.xml`,
+  };
+}
+```
+
+```ts
+// apps/<storefront>/src/app/sitemap.ts — dynamic, server-rendered
+import type { MetadataRoute } from "next";
+import { ServiceProvider } from "@providers/ServiceProvider";
+
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const dto = await ServiceProvider.productService.listIndexable();
+  const base = process.env.NEXT_PUBLIC_SITE_URL ?? "https://example.com";
+  if (!dto.success) return [{ url: base, lastModified: new Date(), priority: 1 }];
+  return [
+    { url: base,                  lastModified: new Date(), priority: 1.0, changeFrequency: "daily" },
+    ...dto.data.map(p => ({
+      url:             `${base}/products/${p.slug}`,
+      lastModified:    new Date(p.updated_at),
+      priority:        0.8,
+      changeFrequency: "weekly" as const,
+    })),
+  ];
+}
+```
+
+Rules:
+- **Sitemaps are generated, not hand-written.** They MUST reflect the DB at request time (or be rebuilt nightly via § 18 job for very large catalogs).
+- **Cap at 50,000 URLs per sitemap.** Beyond that, generate a sitemap index (`sitemap-products.xml`, `sitemap-categories.xml`).
+- **Never include** non-canonical URLs, `noindex` pages, or admin paths.
+- **`lastModified`** must come from `updated_at` on the actual record — not `new Date()` for every entry (Google ignores sitemaps that update every URL on every fetch).
+
+### Hreflang — multi-locale SEO (ties into § 13)
+
+When a storefront ships in multiple locales, every page MUST emit `hreflang` alternates:
+
+```ts
+// EXAMPLE — generateMetadata
+return {
+  alternates: {
+    canonical: `/products/${p.slug}`,
+    languages: {
+      "en-IN":   `/en/products/${p.slug}`,
+      "hi-IN":   `/hi/products/${p.slug}`,
+      "x-default": `/products/${p.slug}`,           // for users whose locale doesn't match any
+    },
+  },
+};
+```
+
+Rule: every locale page links to **every other locale's equivalent page**, plus `x-default`. If a translation doesn't exist, omit that locale from the alternates — never link to a fallback that auto-redirects.
+
+### Admin noindex (routing middleware)
+
+```ts
+// EXAMPLE — apps/<admin>/middleware.ts (or routing-middleware-equivalent)
+import { NextResponse } from "next/server";
+
+export function middleware() {
+  const res = NextResponse.next();
+  res.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet");
+  return res;
+}
+
+export const config = { matcher: "/:path*" };
+```
+
+Belt-and-braces: also set `metadata.robots = { index: false, follow: false }` in the admin app's root `layout.tsx`. The middleware header is the load-bearing rule because it covers every response, including 404 / 500.
+
+### Performance budgets (Core Web Vitals)
+
+Storefront pages have **hard SLOs** (Decision #29):
+
+| Metric | Target (P75 mobile, 4G) | How to measure |
+|--------|------------------------|----------------|
+| LCP (Largest Contentful Paint) | ≤ 2.5s | CrUX / Lighthouse / Vercel Analytics |
+| INP (Interaction to Next Paint) | ≤ 200ms | CrUX / Vercel Analytics |
+| CLS (Cumulative Layout Shift) | ≤ 0.10 | CrUX / Lighthouse |
+| TTFB (Time to First Byte) | ≤ 800ms | server timing header |
+
+Storefront PRs that regress P75 LCP by > 200ms or CLS by > 0.05 are blocked by CI (Lighthouse CI gate). Admin apps are exempt.
+
+### Image rules (LCP + CLS critical)
+
+- **All `<img>` use `next/image`.** Raw `<img>` banned in storefront route components (ESLint: `@next/next/no-img-element`).
+- **Above-the-fold product hero:** `priority`, `fetchPriority="high"`, explicit `width` + `height`.
+- **Width/height must be set** on every image to reserve layout space (CLS).
+- **Format:** AVIF first, WebP fallback, JPEG last. `next/image` handles this; do not bypass.
+- **Don't lazy-load above-the-fold images** — defeats LCP.
+- **Don't use background-image** for primary product imagery — search engines can't index it.
+
+### Fonts
+
+- Use `next/font` for self-hosting (`next/font/google` or `next/font/local`). No `<link rel="preconnect">` to fonts.googleapis.com.
+- Set `display: "swap"` on every font.
+- Only preload the font weight used above the fold.
+
+### URL structure rules
+
+| Rule | Reason |
+|------|--------|
+| Slugs are kebab-case, lowercase, ASCII | Stable, indexable, copy-pasteable |
+| Product slugs include the product name; never the numeric ID | Long-tail keyword coverage |
+| **No trailing slashes** on canonical URLs (`/products/x` not `/products/x/`) | Pick one; mixed forms split link equity |
+| **No query params for primary content** (`/products/red-shoes` not `/products?slug=red-shoes`) | Search engines treat `?` URLs as parameter variants |
+| Filter/sort UI uses query params (`/category/shoes?sort=price-asc`) | Canonical points to the unfiltered URL |
+| Pagination uses `?page=2` | Each paginated page's canonical points to **itself**, not to page 1 (rel=prev/next was deprecated in 2019) |
+| Renamed slugs MUST 301-redirect from the old slug for at least 12 months | Preserve link equity; track in a `slug_redirects` table |
+
+### 404 / 410 / soft-404
+
+- **404 for "this resource never existed":** `notFound()` from `next/navigation`.
+- **410 for "this resource permanently deleted":** custom `notFound()` variant that sets `status: 410` — prevents Google from re-crawling.
+- **Soft-404 is banned**: returning 200 with "no results found" body is detected by Google and demotes the site. If the route returns no content, return 404 or 410.
+
+### Pagination SEO
+
+```ts
+// EXAMPLE — category page with pagination
+// Next.js 15+: `searchParams` is a Promise — await it before reading.
+export async function generateMetadata(
+  { searchParams }: { searchParams: Promise<{ page?: string }> },
+): Promise<Metadata> {
+  const { page: pageParam } = await searchParams;
+  const page = Number(pageParam ?? 1);
+  return {
+    title:      page > 1 ? `Shoes — Page ${page}` : "Shoes",
+    alternates: { canonical: page > 1 ? `/category/shoes?page=${page}` : `/category/shoes` },
+    robots:     { index: page <= 5, follow: true },         // deep pages: noindex,follow
+  };
+}
+```
+
+Rules:
+- Each paginated page is canonical to **itself** (Google deprecated `rel=prev/next` in 2019).
+- Deep pages (`page > 5` is a reasonable default) are `noindex, follow` to preserve crawl budget while still letting bots walk to the last product.
+
+### Title and description rules
+
+| Field | Min | Max | Rules |
+|-------|-----|-----|-------|
+| `<title>` | 30 chars | 60 chars (≈ 580 px) | Primary keyword in first 50 chars; brand name suffix via `template`; unique per page; no `\|` chains > 2 segments; no ALL-CAPS; no clickbait |
+| `meta description` | 70 chars | 160 chars | Active voice; includes a soft CTA; unique per page; never auto-generated from the first paragraph; do **not** repeat the H1 verbatim |
+| `<h1>` | 1 | 1 | Exactly one `<h1>` per page; visually matches the page topic and the title tag's primary keyword |
+
+Storefront PRs that ship a page with a duplicate `<title>` or empty `<meta description>` are blocked by CI (Lighthouse SEO gate + custom check).
+
+### HTML semantics & heading hierarchy
+
+| Rule | Why |
+|------|-----|
+| Use semantic elements: `<header>`, `<nav>`, `<main>`, `<article>`, `<section>`, `<aside>`, `<footer>` | Search engines weight content inside `<main>` and `<article>` higher than generic `<div>` soup |
+| **Exactly one `<h1>` per page** | Multiple H1s dilute the page topic signal |
+| Heading levels descend without gaps: `<h1>` → `<h2>` → `<h3>` — never skip from `<h1>` straight to `<h3>` | Crawler builds an outline from heading levels; gaps break the outline |
+| Set `<html lang="...">` on every page — value reflects the current locale | Determines which language model Google applies and powers `hreflang` |
+| Set `<meta charset="utf-8">` and `<meta name="viewport" content="width=device-width,initial-scale=1">` (Next.js does both by default) | Charset prevents mojibake; viewport is required for mobile-friendliness |
+| Wrap clickable items in `<a>` with `href` — never `<div onClick>` | Bots only follow real anchors; div-clicks are invisible to indexing |
+| Use `<button>` for in-page actions, `<a>` for navigation | Same reason: bots follow `<a>` |
+
+### Alt text rules
+
+| Image type | Alt text rule |
+|------------|--------------|
+| Decorative (icons, dividers) | `alt=""` — empty string, not omitted |
+| Functional (icon-only button) | `alt` describes the **action** (`"Add to cart"`), not the icon |
+| Content (product hero, article images) | `alt` describes the **subject**, ≤ 125 chars, no keyword stuffing |
+| Logo | `alt="<Brand>"` (not `"<Brand> logo"` — screen readers already announce "image"). If the logo links to home, that's the only place it needs alt text |
+
+Banned: `alt="image"`, `alt="photo"`, `alt="product image"`, `alt` containing the file name. ESLint rule `jsx-a11y/img-redundant-alt`.
+
+### Internal & external linking
+
+| Rule | Reason |
+|------|--------|
+| **Internal:** descriptive anchor text — "see the size guide", not "click here" | Anchor text is one of Google's strongest relevance signals |
+| **Internal:** every important page reachable within 3 clicks from the homepage | Crawl depth correlates with index priority |
+| **Internal:** breadcrumb component on every category and product page (also emits `BreadcrumbList` JSON-LD) | Reinforces site structure |
+| **Internal:** no `rel="nofollow"` on internal links | You don't gain anything; you lose link equity flow |
+| **External user-generated** (reviews, comments): `rel="ugc"` | Google treats `ugc` as a hint (introduced 2019); use it to disclose user-authored links so they aren't counted as your editorial endorsement |
+| **External sponsored / affiliate**: `rel="sponsored"` | Hint to Google plus FTC disclosure obligation; pair with visible "Sponsored" / "Affiliate" copy in-page |
+| **External `target="_blank"`**: `rel="noopener noreferrer"` | Security + prevents reverse `window.opener` exploits |
+| Avoid `JavaScript:` URLs, fragment-only links for routing, and links that only resolve after a client-side event | Crawlers don't execute arbitrary JS handlers |
+| **Max ~100 unique outbound links per page** (informal Google guidance — still useful for crawl budget) | Diminishing relevance signal beyond that |
+
+### Redirects
+
+| Status | When |
+|--------|------|
+| **301 Moved Permanently** | Renamed slug, consolidated page, HTTPS upgrade — preserves ≈ 100% of link equity |
+| **308 Permanent Redirect** | Same as 301 but preserves method (POST stays POST). Use for API endpoints, not page URLs |
+| **302 Found** | Temporary — A/B tests, region rollouts, maintenance windows |
+| **307 Temporary Redirect** | Same as 302 but method-preserving |
+
+Rules:
+- **No redirect chains.** A 301 → 301 → 200 is two redirects; flatten to one. CI gate: crawl staging and fail PR if any URL needs > 1 hop.
+- **HTTPS upgrade** is a **single** 301 from `http://` to `https://`. Configured at the platform (Vercel) edge, never in app code.
+- **`www` vs apex** is a single 301 in one direction; pick one canonical host **per storefront** and never switch. Default: apex (`example.com`), redirecting `www.example.com` → apex with a single 301 at the edge. The choice MUST be recorded in the per-app README; switching later forfeits link equity.
+- **Slug rename** writes a row to `slug_redirects (old_slug, new_slug, expires_at)` — at least 12 months retention, served as 301 by middleware.
+- **404 → 301 backfill** is forbidden mid-session: if a user lands on a 404 that you fix later, don't retroactively add a redirect — Google has already crawled the 404 once; the second crawl will pick up the live page on its own.
+
+### HTTPS, HSTS, and mixed content
+
+| Rule | Setting |
+|------|---------|
+| HTTPS only — HTTP redirects to HTTPS at the edge | Vercel default |
+| HSTS header on production: `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload` | Set in routing middleware once site is fully HTTPS |
+| No mixed content: every `<img>` / `<script>` / `<link>` / `fetch()` URL is HTTPS or protocol-relative | CSP enforces at runtime (run report-only in staging to surface offenders before promoting to enforce); ESLint can't reliably catch dynamic URLs |
+| Submit to the HSTS preload list once `max-age >= 31536000` and `includeSubDomains; preload` are set | Permanent — only do this when sure |
+
+### Server-rendering rule for indexable pages
+
+Indexable storefront pages MUST be **server-rendered** — Server Components (default in App Router) or `generateStaticParams` for static generation. Client-Component-only pages with empty initial HTML are deprioritized by Google ("rendered later" queue) and may not appear in search for hours.
+
+| Allowed | Banned for indexable pages |
+|---------|---------------------------|
+| Server Components fetching data via `ServiceProvider` (§ 27) | Whole-page Client Components that fetch in `useEffect` |
+| `generateStaticParams` for known slugs | `"use client"` at the route root |
+| Streaming Server Components with `<Suspense>` | Returning empty `<main>` and filling it on the client |
+| Client islands for interactivity (cart button, reviews widget) **inside** a server-rendered page | Client-only pagination that hides products from bots |
+
+CI check: Lighthouse + a custom curl-and-grep script verifies the **server response HTML** contains the H1 and primary content of every storefront page.
+
+### Faceted navigation
+
+Filter/sort UI generates many URL variants (`/category/shoes?color=red&sort=price-asc`). Without rules they explode the index and dilute equity.
+
+Rules:
+- **Every filtered URL canonicals to the unfiltered category URL.** `<link rel="canonical" href="/category/shoes">` on `/category/shoes?color=red`.
+- **`robots.txt` blocks high-cardinality query params:** `Disallow: /*?*sort=` and `Disallow: /*?*color=` — keeps bots focused on category and product pages.
+- **No links to filtered URLs from header/footer/sitemap.** Filtered URLs exist only when users click filter UI.
+- **Exception:** a small allowlist of high-intent filters (e.g. `?category=men` if it's effectively a sub-category) gets its own canonical sub-category page with full metadata, JSON-LD, and sitemap entry.
+
+### Out-of-stock, discontinued, and seasonal products
+
+| State | Page status | Sitemap | JSON-LD `availability` | Indexable |
+|-------|-------------|---------|-----------------------|-----------|
+| In stock | 200 | yes | `InStock` | yes |
+| Out of stock (temporary) | 200 — keep the page | yes | `OutOfStock` or `BackOrder` | yes (preserves rankings; never 404 a temporarily OOS product) |
+| Discontinued (forever) | 410 Gone | no | n/a | no — and ideally 301-redirect to the parent category or a successor product |
+| Seasonal (returns next year) | 200 with explicit "Back in [Season]" copy | yes | `OutOfStock` | yes |
+
+### Cache headers (HTML vs static assets)
+
+| Resource | `Cache-Control` |
+|----------|----------------|
+| HTML (storefront page) | `public, max-age=0, must-revalidate, s-maxage=60, stale-while-revalidate=300` — short edge cache, instant invalidation on deploy |
+| `/_next/static/*` (Next.js immutable bundles) | `public, max-age=31536000, immutable` (Next sets this) |
+| User-uploaded images via `next/image` optimizer | `public, max-age=60, s-maxage=31536000, immutable` (Next sets this) |
+| `robots.txt`, `sitemap.xml` | `public, max-age=0, must-revalidate, s-maxage=3600` |
+| `/api/*` JSON endpoints | `private, no-store` unless explicitly cacheable (Law #2 still applies to user-state) |
+| Admin app HTML | `private, no-store` (admin is never cached at the CDN) |
+
+### Resource hints
+
+```tsx
+// app/layout.tsx — only the hints that actually pay off
+<link rel="dns-prefetch" href="https://images.cdn.example.com" />
+<link rel="preconnect"   href="https://images.cdn.example.com" crossOrigin="" />
+```
+
+Rules:
+- **`preconnect`** only for origins on the critical render path (image CDN, font CDN if not self-hosted). More than 3–4 preconnects degrade performance.
+- **`preload`** only for the LCP image and the above-the-fold font weight. Everything else is a regression.
+- **No `prefetch`** of pages — Next.js handles it for `<Link>` automatically; don't add manual hints.
+
+### Open Graph image generation (`next/og`)
+
+```tsx
+// app/products/[slug]/opengraph-image.tsx — auto-discovered by Next.js
+import { ImageResponse } from "next/og";
+import { ServiceProvider } from "@providers/ServiceProvider";
+
+// No `runtime = "edge"` — Fluid Compute (default Node.js runtime on Vercel) handles
+// ImageResponse natively. Edge Functions are not recommended on the current platform.
+export const size        = { width: 1200, height: 630 };
+export const contentType = "image/png";
+
+// Next.js 15+: `params` is a Promise.
+export default async function OGImage(
+  { params }: { params: Promise<{ slug: string }> },
+) {
+  const { slug } = await params;
+  const dto = await ServiceProvider.productService.getBySlug(slug);
+  if (!dto.success) {
+    // Fall through to the brand-level static fallback at app/opengraph-image.png
+    // by returning a minimal placeholder; the static file is served when this route
+    // isn't matched, so most missing-data cases never hit this branch.
+    return new ImageResponse(<div style={{ width: "100%", height: "100%", background: "#fff" }} />, size);
+  }
+  return new ImageResponse(
+    <div style={{ display: "flex", width: "100%", height: "100%", background: "#fff", color: "#000", fontSize: 64, padding: 64 }}>
+      <div style={{ flex: 1 }}>{dto.data.name}</div>
+    </div>,
+    size,
+  );
+}
+```
+
+Rules:
+- **OG image is 1200×630** (Facebook / LinkedIn standard, works for Twitter `summary_large_image`).
+- **Twitter-specific** image only if it diverges meaningfully — usually omit and reuse the OG image.
+- **Always set `og:image:alt`** in `generateMetadata`.
+- **Static brand-level fallback** at `app/opengraph-image.png` is mandatory — every dynamic `opengraph-image.tsx` route MUST have a static sibling at the parent route segment, so missing source data never returns a broken image to scrapers.
+- **Rate-limit dynamic OG routes.** Image generation is expensive (font loading, JSX → PNG); without a rate limit, a bot can spike your invocation bill. Apply the §7a `createRateLimitMiddleware` pattern to `opengraph-image.tsx` paths, or cache aggressively via `Cache-Control: public, s-maxage=86400, stale-while-revalidate=604800` so the CDN absorbs repeat fetches.
+
+### Extended Open Graph (storefront product pages)
+
+```ts
+return {
+  openGraph: {
+    type:        "product",                  // ← REQUIRED for the product:* namespace below to be parsed
+    title:       p.name,
+    description: p.short_description,
+    url:         `${base}/products/${p.slug}`,
+    siteName:    "Example Store",
+    locale:      "en_IN",
+    images:      [{ url: p.primary_image_url, width: 1200, height: 630, alt: p.name }],
+  },
+  other: {
+    // Facebook Shops / Pinterest Rich Pin product tags — only honored when og:type = "product"
+    "product:price:amount":     (p.price_cents / 100).toFixed(2),
+    "product:price:currency":   p.currency,
+    "product:availability":     p.in_stock ? "in stock" : "out of stock",
+    "product:brand":            p.brand_name,
+    "product:retailer_item_id": p.sku,
+  },
+};
+```
+
+> Rule: any `product:*` / `article:*` / `video:*` namespaced OG tag MUST be paired with the matching `og:type`. Sending `product:price:amount` under `og:type=website` is silently ignored by every parser.
+
+### Schema.org — extended types
+
+Beyond the table in "Structured data (JSON-LD)" earlier, these types apply where relevant:
+
+| `@type` | Use when | Notes |
+|--------|----------|-------|
+| `Review` + `AggregateRating` | Product page has user reviews | Reviews MUST be real and from your own platform; fake or aggregated-elsewhere reviews violate Google's reviews policy (penalized since 2023) |
+| `LocalBusiness` (or `Store`) | Physical storefront(s) | Include `address`, `geo`, `openingHoursSpecification`, `telephone`; NAP must match Google Business Profile exactly |
+| `Person` | Author bylines on articles | Required for E-E-A-T — include `sameAs` linking to author's profiles (LinkedIn etc.) |
+| `Article` / `NewsArticle` / `BlogPosting` | Editorial content | Set `datePublished`, `dateModified`, `author` (Person), `image` (1200×630 min) |
+| `VideoObject` | Embedded video on a page | Set `name`, `description`, `thumbnailUrl`, `uploadDate`, `duration` (ISO 8601), `contentUrl` |
+| `OfferCatalog` | Category page listing offers | Combine with `ItemList` |
+| `WebSite` + `SearchAction` | Root layout | Enables Google site-search box for branded queries |
+| `SiteNavigationElement` | Header / footer nav | Optional but reinforces site structure |
+| `Recipe`, `Event`, `Course`, `JobPosting` | If applicable | Each has its own required field set — consult Google's rich-result docs before adding |
+| ~~`HowTo`~~ | **Don't add** — Google deprecated `HowTo` rich results in 2023 |
+
+Validation gate: every PR that adds or modifies JSON-LD runs against the **Schema.org validator** and Google's **Rich Results Test** in CI. A failing validation blocks the merge.
+
+### Twitter Card extended
+
+```ts
+twitter: {
+  card:        "summary_large_image",
+  site:        "@examplestore",
+  creator:     "@authorhandle",          // article pages — author's Twitter handle
+  title:       p.name,
+  description: p.short_description,
+  images:      [{ url: p.primary_image_url, alt: p.name }],
+},
+```
+
+`twitter:card` values: `summary` (small thumbnail), `summary_large_image` (default for storefront), `player` (video), `app` (mobile app deep-link). Use `summary_large_image` unless you have a specific reason.
+
+### Sitemap variants
+
+| Variant | When |
+|--------|------|
+| `sitemap.xml` | Default — pages |
+| `sitemap-index.xml` | > 50,000 URLs or > 50 MB uncompressed → split into per-domain sitemaps and reference all from the index |
+| Image sitemap (extension on the page sitemap) | If image discovery is important (visual catalog) — adds `<image:image>` entries |
+| Video sitemap | Only if video is primary content |
+| News sitemap | Only for Google News-eligible publishers |
+
+Submit `sitemap.xml` URL in **Google Search Console** and **Bing Webmaster Tools** at site launch. Resubmit only on structural changes.
+
+### Mobile rules (mobile-first indexing is the default since 2023)
+
+| Rule | Threshold |
+|------|-----------|
+| Body font size | ≥ 16px |
+| Tap target size | ≥ 48 × 48 CSS px with ≥ 8 px gap to adjacent targets |
+| Viewport meta | `width=device-width, initial-scale=1` (Next.js default — never override with `user-scalable=no` per § 28 a11y) |
+| No horizontal scroll at 360px viewport | Container max-width + responsive Tailwind classes |
+| Same content on mobile and desktop | Hidden-on-mobile content is ignored by Google's mobile-first index |
+| Same structured data on mobile and desktop | Parity check |
+
+### Search Console & ownership verification
+
+| Tool | Verification method |
+|------|---------------------|
+| Google Search Console | DNS TXT record OR `google[hash].html` file in `public/` — prefer DNS |
+| Bing Webmaster Tools | DNS TXT or `BingSiteAuth.xml` in `public/` |
+| Cloudflare/Vercel Analytics (optional) | Per-platform integration |
+
+Verification files in `apps/<storefront>/public/` are committed to the repo so deployments don't lose verification. **Never commit the API keys** the verification token might gate — only the static verification artifact.
+
+### Content quality (Helpful Content & E-E-A-T)
+
+| Rule | Why |
+|------|-----|
+| Every page has a unique value proposition — no near-duplicate "city pages" generated from a template with substituted city names | Google's spam policy explicitly penalizes scaled doorway pages |
+| Long-form pages ≥ 800 words **only** when the topic warrants depth; never pad for word count | Helpful Content update demotes thin and padded content |
+| Articles carry a visible author byline linking to a `Person` page with photo, bio, and credentials | E-E-A-T signal: Experience, Expertise, Authoritativeness, Trust |
+| Editorial articles include `datePublished` and `dateModified` (visibly and in `Article` JSON-LD) | Freshness signal |
+| First-person experience signals on review/howto content ("we tested", real photos, original quotes) | "Experience" signal added to E-A-T in 2022 |
+| Reviews are real, from real customers, with verified-purchase markers where applicable; AI-generated or scraped reviews are forbidden | Google Reviews policy — penalized since 2023 |
+| AI-assisted content is allowed if it meets the same quality bar as human content **and** carries human editorial oversight; pure auto-generated content at scale is penalized | Google's stance: focus on quality, not method |
+| Disclose paid/sponsored relationships in-page **and** via `rel="sponsored"` on links | FTC + Google requirement |
+
+### Crawl-budget hygiene
+
+| Rule | Why |
+|------|-----|
+| Block known parameter explosions (`?sessionid=`, `?utm_*`, `?fbclid=`) via canonical tags + Search Console parameter handling | Wasted crawl on infinite duplicates |
+| No infinite calendar / date-picker URLs (`/events/2026/05/14/15/...`) — cap depth at a real horizon | Bots wander forever otherwise |
+| Server-rendered listing pages, never lazy-load-on-scroll for the primary product listing | Bots don't scroll |
+| Internal search results (`/search?q=...`) `noindex, nofollow` | They're infinite and low-quality from Google's POV |
+| Print views, "view as PDF", etc. either omitted or `<link rel="canonical">` to the canonical HTML page | Duplicate content |
+
+### Status codes for SEO
+
+| Code | When |
+|------|------|
+| 200 | Page exists and is the canonical version |
+| 301 | Permanent redirect (slug rename, HTTPS, www→apex) — single hop |
+| 302 / 307 | Temporary redirect (A/B test, geo-rollout, maintenance) |
+| 308 | Permanent redirect for non-GET methods |
+| 404 | Resource never existed; do not include in sitemap |
+| 410 | Resource permanently deleted; tells Google to drop the URL faster than 404 |
+| 451 | Legally restricted (GDPR removal, court order) |
+| 503 | Maintenance — include `Retry-After` header; short outages don't impact rankings, long ones do |
+
+Banned: returning 200 with a "Not found" body (**soft-404**). Returning 200 for a page that's `noindex` and empty defeats both rankings and crawl budget.
+
+### Renames & migrations
+
+- **Slug renames:** write to `slug_redirects` (12-month retention min), serve 301 in routing middleware.
+- **Domain migrations:** plan-of-record document required; map every old URL to a new URL (1:1); 301 the entire mapping; submit change of address in Search Console; keep the old domain serving redirects for ≥ 12 months.
+- **Site-wide redesigns:** preserve URL structure unless the rename is the explicit goal. Changing HTML structure alone is safe; changing URLs requires the slug-redirect process.
+
+### What never to do
+
+- Don't put SEO logic in the component body — derive metadata in `generateMetadata` on the server.
+- Don't use `client`-side meta-tag mutation libraries.
+- Don't inject structured data with user-supplied HTML — escape `<` in stringified JSON (already in the `JsonLd` helper).
+- Don't `noindex` a page **and** include it in the sitemap. Pick one signal.
+- Don't change canonical URLs across deploys without a 301 redirect.
+- Don't ship `robots.txt` blocking everything to production. The non-prod gate (`VERCEL_ENV !== "production"`) is the rule.
+- Don't keyword-stuff `<title>` / `<meta description>` / `alt` — Google's spam policies penalize it.
+- Don't add `Review` / `AggregateRating` JSON-LD without real reviews backing it — fake-review schema is a manual-action offense.
+- Don't 302-redirect what should be a 301 — equity loss compounds across deploys.
+- Don't redirect a deleted product to the homepage — use 410 or 301 to the parent category / successor product.
+- Don't hide content behind a click-to-expand purely to defeat scrollers — content hidden under interaction is partly discounted.
+- Don't translate URLs without `hreflang` — duplicate-content penalties on near-identical pages.
+- Don't ship a `sitemap.xml` containing `noindex`, 404, 410, or `Disallow`'d URLs — every contradictory signal weakens the rest.
+- Don't use `<a target="_blank">` without `rel="noopener noreferrer"` — security + bots treat it as suspicious.
 
 ---
 
@@ -2509,6 +3429,84 @@ export class ContactHttpRepo implements ContactRepo {
 
 ---
 
+## § 17a Idempotency Keys
+
+For POST endpoints that trigger external side effects or money movement, accept an `Idempotency-Key` header from the client and replay the cached response on duplicate keys.
+
+### When it applies
+
+| Endpoint class | Required | Reason |
+|----------------|----------|--------|
+| `POST /payments/*` (capture, refund, intent create) | yes | External money movement; double-charge is unacceptable |
+| `POST /orders` (checkout submit) | yes | Triggers payment + inventory + email |
+| `POST /invoices` (issue, regenerate) | yes | Triggers external doc-signing or PDF generation |
+| Any POST that emits a webhook or enqueues a job (§ 18) | yes | Side effects survive the request |
+| Pure DB-only writes (`POST /contacts`) | optional | Recommended for write-heavy admin UIs; the cost is low |
+
+### Storage
+
+```ts
+// EXAMPLE — packages/database/src/schema/idempotency.ts
+export const idempotencyKeys = pgTable("idempotency_keys", {
+  key:         text("key").primaryKey(),          // "<user_id>:<endpoint>:<client_key>" — partitioned
+  response:    jsonb("response").notNull(),       // serialized DTO body
+  status_code: integer("status_code").notNull(),
+  created_at:  timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  // TTL 24h; a background job (§ 18) prunes rows older than 24h.
+});
+```
+
+### Middleware
+
+```ts
+// EXAMPLE
+export async function withIdempotency(
+  req:     Request,
+  handler: () => Promise<DTO<unknown>>,
+): Promise<Response> {
+  const clientKey = req.headers.get("idempotency-key");
+  if (!clientKey) return jsonResponse(await handler());
+
+  const userId   = (req as AppRequest).user?.id ?? "anon";
+  const endpoint = `${req.method} ${new URL(req.url).pathname}`;
+  const fullKey  = `${userId}:${endpoint}:${clientKey}`;
+
+  const [existing] = await db.select().from(idempotencyKeys).where(eq(idempotencyKeys.key, fullKey));
+  if (existing) {
+    return new Response(JSON.stringify(existing.response), {
+      status: existing.status_code,
+      headers: { "content-type": "application/json", "idempotent-replay": "true" },
+    });
+  }
+
+  const result = await handler();
+  // Cache 2xx and 4xx; never cache 5xx — let the client retry against fresh state.
+  if (result.code < 500) {
+    await db.insert(idempotencyKeys).values({
+      key: fullKey, response: result, status_code: result.code,
+    });
+  }
+  return jsonResponse(result, result.code);
+}
+```
+
+### Rules
+
+- **Key partitioning** — `(user_id, endpoint, client_key)`. Two users can submit the same client-supplied key without colliding; the same user can reuse keys across endpoints.
+- **TTL = 24 hours.** After that, the same key is allowed to produce a fresh side effect.
+- **Replays** carry an `Idempotent-Replay: true` response header and the original status code.
+- **5xx responses are NOT cached** — let the client retry against fresh state.
+- **In-flight duplicates** wait for the original to complete (or return 409 — tracked as D-14 in § 10a).
+- `Idempotency-Key` is REST-only. tRPC procedures that trigger external side effects accept the key as an explicit input field: `z.object({ idempotencyKey: z.string().uuid(), ... })` and call the same middleware-equivalent inside the Service.
+
+### What never to do
+
+- Don't reuse a single key across endpoints — partition by endpoint.
+- Don't replay if the cached response was 5xx.
+- Don't log the key unredacted; treat it as an opaque identifier.
+
+---
+
 ## § 18 Background Jobs (`@repo/pipeline`)
 
 Long-running work — email sending, webhook delivery, report generation, retried external calls — lives in `packages/pipeline/`. Imported via `@repo/pipeline`.
@@ -2561,11 +3559,21 @@ To enqueue a job atomically with a DB write, write a row to an `outbox` table in
 
 ## § 19 API Versioning
 
-When a tRPC procedure's input/output shape changes incompatibly, old mobile clients and stale browser tabs break.
+When a tRPC procedure's input/output shape (or a REST resource shape) changes incompatibly, old mobile clients and stale browser tabs break.
 
 ### Rule
 
-**Procedure inputs are append-only by default. Breaking changes require a versioned procedure beside the old one.**
+**Procedure inputs and REST resource shapes are append-only by default. Breaking changes require a versioned procedure or route beside the old one.**
+
+### REST versioning during the tRPC transition
+
+Until `packages/trpc` is the only transport, REST is also a wire contract. The REST policy mirrors tRPC's:
+
+- **Default namespace:** `/api/v1/<resource>` for all current REST endpoints. New REST routes added during the transition land under `/api/v1/`.
+- **Breaking changes:** introduce `/api/v2/<resource>` beside `v1`. Keep `v1` operational for the deprecation window.
+- **Header alternative:** clients MAY send `Accept-Version: 2` instead of using the URL. The server prefers the header when both are present.
+- **Sunset signalling:** during the deprecation window, every `v1` response includes a `Sunset: <RFC 3339 date>` header and a `Deprecation: true` header. Log each `v1` call with `logger.warn({ route, clientVersion }, "deprecated route used")`.
+- **No version bump for additive change.** Adding a field or an endpoint stays on the current version.
 
 ### Append-only (safe)
 
@@ -2684,6 +3692,27 @@ const schema = z.object({
 });
 
 export const env = schema.parse(process.env);  // throws on missing/invalid
+```
+
+```ts
+// EXAMPLE — apps/<storefront>/src/env.ts (Next.js app — SEO-relevant vars)
+import { z } from "zod";
+
+const schema = z.object({
+  NODE_ENV:                z.enum(["development", "test", "production"]),
+
+  // Used by § 13a SEO: metadataBase, canonical URLs, sitemap base, OG/JSON-LD URLs.
+  // MUST be the production origin in prod and the deploy preview origin in non-prod.
+  NEXT_PUBLIC_SITE_URL:    z.string().url(),
+
+  // Platform "is this production?" marker — drives robots.txt / X-Robots-Tag gating
+  // in § 13a. Vercel sets VERCEL_ENV automatically; replace with your platform's
+  // equivalent on non-Vercel hosts (e.g. RAILWAY_ENVIRONMENT, FLY_REGION_KIND).
+  // Optional in dev; required to equal "production" before robots.txt allows indexing.
+  VERCEL_ENV:              z.enum(["production", "preview", "development"]).optional(),
+});
+
+export const env = schema.parse(process.env);
 ```
 
 ### Adding a new env var (checklist)
@@ -2902,7 +3931,7 @@ export function formatMoney(m: Money, locale = "en-IN"): string {
 
 ## § 26 Pagination Strategies
 
-`PAGINATED_DTO<T>` is offset/limit. This is the default and works for most lists.
+`DTO<Paginated<T>>` is offset/limit. This is the default and works for most lists.
 
 ### When to switch to cursor `[DECIDE — confirm]`
 
@@ -2913,20 +3942,33 @@ Use cursor pagination when **any** are true:
 
 Use offset/limit otherwise — it's simpler, supports "jump to page N", and the UX is more familiar.
 
-### Cursor DTO shape `[TARGET — not yet implemented]`
+### Cursor payload shape `[TARGET — not yet implemented]`
+
+Cursor pagination keeps the same `DTO<T>` envelope; only the data shape changes:
 
 ```ts
 // EXAMPLE — additive, not a replacement
-export interface CursorSuccessDTO<T> {
-  success:    true;
-  code:       SUCCESS_CODES;
-  message:    string | null;
-  data:       T[];
+export interface Cursored<T> {
+  items:      T[];
   nextCursor: string | null;  // opaque; null = end of list
 }
+
+// Return type for cursor endpoints:
+//   Promise<DTO<Cursored<ParsedContact>>>
 ```
 
-`PAGINATED_DTO<T>` (offset) and `CURSOR_DTO<T>` (cursor) coexist. The Service decides per endpoint.
+`DTO<Paginated<T>>` (offset) and `DTO<Cursored<T>>` (cursor) coexist. The Service decides per endpoint.
+
+### One shape per procedure
+
+When a domain genuinely needs both pagination styles, expose them as **two procedures**, not one polymorphic procedure:
+
+| Use | Procedure | Returns |
+|-----|-----------|---------|
+| Admin list view ("page 3 of 42") | `contact.list` | `DTO<Paginated<ParsedContact>>` |
+| Feed view / infinite scroll | `contact.feed` | `DTO<Cursored<ParsedContact>>` |
+
+Two named procedures preserve discriminated-union narrowing on the client (one static shape per call site), simplify edge caching (different cache keys per shape), and keep types static. Do not introduce a runtime flag that switches the response shape — that's hidden polymorphism.
 
 ### What never to do
 
@@ -2954,10 +3996,10 @@ export default async function ContactsPage() {
   const user = await getCurrentUser();
   if (!user) redirect("/login");
   const result = await ServiceProvider.contactService.getAll({ page: 1, limit: 20 }, user);
-  if (!result.success) throw new Error(result.message);  // error.tsx boundary handles
-  return <ContactList initialData={result.data} pagination={{
-    currentPage: result.currentPage, limit: result.limit, total: result.total, totalPages: result.totalPages,
-  }} />;
+  if (!result.success) throw new Error(result.message);   // error.tsx boundary handles
+  // result.data is Paginated<ParsedContact> — items + pagination meta nested inside `data`
+  const { items, currentPage, limit, total, totalPages } = result.data;
+  return <ContactList initialData={items} pagination={{ currentPage, limit, total, totalPages }} />;
 }
 ```
 
@@ -2981,11 +4023,21 @@ const result: DTO<ParsedContact[]> = await fetch(`${env.API_URL}/api/contacts`, 
 
 `[DECIDE — for each app, document which mode it uses: direct or fetch-to-api]`
 
+### Server Components and the tRPC client
+
+**Server Components do NOT use the tRPC client.** The `trpc` export in `lib/api/trpc.ts` is browser-only — it reads `NEXT_PUBLIC_API_URL` and a Firebase token from the browser session. Server Components reach the Service through `ServiceProvider` directly. Two reasons:
+
+1. The tRPC client adds an HTTP round-trip to the same process — wasted latency.
+2. The tRPC context expects a `Request` with browser auth headers; a Server Component has neither.
+
+If the API truly runs in a different process (cross-app), use `fetch` with a server-issued token — not a tRPC client.
+
 ### What never to do
 
 - Don't import a Presenter from a Server Component — Presenters expect a browser environment.
 - Don't import `useState` or any React hook into a Server Component.
 - Don't pass a `Service` instance through props — Server Components run once on the server; pass plain data to Client Components.
+- Don't import `trpc` from `lib/api/trpc.ts` in a Server Component — see above.
 
 ---
 
@@ -2999,7 +4051,15 @@ Every Generic component meets WCAG 2.1 AA:
 - **Contrast:** ≥ 4.5:1 body text, ≥ 3:1 large text and UI components.
 - **Form errors:** announced via `aria-live="polite"`, associated to inputs via `aria-describedby`.
 
-A11y is enforced by `eslint-plugin-jsx-a11y`. Don't disable rules without a written justification in the surrounding comment.
+A11y is enforced at three layers:
+
+| Layer | Tool | Scope |
+|-------|------|-------|
+| Lint | `eslint-plugin-jsx-a11y` | Static rules on every `.tsx` file |
+| Unit (component) | `axe-core` via `vitest-axe` | Every `Generic*` ships with `expect(await axe(component)).toHaveNoViolations()` in its test file |
+| Integration | `@axe-core/playwright` in e2e | At minimum: every route-level `_view.tsx` and `_form.tsx` |
+
+Don't disable lint rules without a written justification in the surrounding comment. Don't add a `Generic*` component without an axe assertion in its test file.
 
 ---
 
@@ -3008,10 +4068,13 @@ A11y is enforced by `eslint-plugin-jsx-a11y`. Don't disable rules without a writ
 | Trigger | Required checks |
 |---------|----------------|
 | PR | `tsc --noEmit`, `eslint`, `vitest run`, `next build` for affected frontend apps, `turbo build` for affected packages |
+| PR touching `apps/<storefront>` | All PR checks **plus** Lighthouse CI (mobile preset, P75 budgets per Decision #29) **plus** SEO assertion script (curl every storefront route in the preview deploy and grep for `<h1>`, `<meta name="description">`, `alternates.canonical`, JSON-LD `@type`) |
 | Main | All PR checks + integration tests against a real DB + deployment |
 
 - Cache: Turborepo remote cache keyed on package hash.
 - Branch protection: PRs require 1 review, all checks green, rebase-only (no merge commits).
+- **Storefront performance gate (Decision #29):** Lighthouse CI fails the PR when P75 LCP regresses by > 200 ms, CLS by > 0.05, or any of LCP > 2.5 s / INP > 200 ms / CLS > 0.10 / TTFB > 800 ms is breached. Configured in `.github/workflows/lighthouse.yml`.
+- **Storefront SEO gate (§ 13a):** the SEO assertion script fails the PR when any storefront route ships with a missing/duplicate `<title>`, missing `meta description`, missing `alternates.canonical`, or page-type without its required JSON-LD block.
 
 ---
 
@@ -3032,18 +4095,91 @@ A11y is enforced by `eslint-plugin-jsx-a11y`. Don't disable rules without a writ
 - Service methods may add child spans: `withSpan("ContactService.getAll", async () => { ... })`.
 - Span attributes always include `requestId`, plus `userId` and `tenantId` when present.
 
-Backend: `[DECIDE — Sentry / OTLP / Honeycomb / Datadog]`.
+Backend: `[DECIDE — Sentry / OTLP / Honeycomb / Datadog]` — tracked as D-13 in § 10a.
+
+---
+
+## § 31a Metrics & SLOs
+
+Logs (§ 8, § 22) tell you *what happened*. Traces (§ 31) tell you *where time went*. Neither answers "what's the p95 latency on `contact.list`?" — that's metrics.
+
+### The four signals
+
+Every API app exports the following metrics via OpenTelemetry meters. Default scrape: Prometheus exposition at `/metrics` (auth-gated). Switch to OTLP push when D-13 lands.
+
+| Metric | Type | Labels | What it answers |
+|--------|------|--------|------------------|
+| `http_requests_total` | counter | `method`, `route`, `status` | Rate (R of RED) |
+| `http_request_duration_seconds` | histogram | `method`, `route`, `status` | Duration (D of RED), p50/p95/p99 |
+| `trpc_procedure_duration_seconds` | histogram | `procedure`, `success` | Per-procedure latency |
+| `service_method_errors_total` | counter | `service`, `method`, `code` | Errors (E of RED) — increments on every `logger.error` from a Service |
+| `db_query_duration_seconds` | histogram | `service`, `query_kind` | DB saturation indicator |
+| `queue_jobs_total` | counter | `job_name`, `status` (`enqueued` / `succeeded` / `failed` / `dlq`) | Background-job throughput (§ 18) |
+
+`route` and `procedure` labels are **low-cardinality** — never path params, never user IDs.
+
+### SLOs
+
+Per app, declare the SLI/SLO at the top of the app's README:
+
+| SLI | SLO target | Window |
+|-----|-----------|--------|
+| Availability — successful response rate on `/api/*` | 99.5% (internal admin), 99.9% (storefront / checkout) | 30-day rolling |
+| Latency — p95 of `http_request_duration_seconds` on user-visible routes | < 500 ms (admin), < 200 ms (storefront read) | 30-day rolling |
+
+**Error budget** = `1 − SLO`. When the budget is exhausted, non-critical deploys pause until it recovers. Critical fixes (security, P1 bugs) always ship.
+
+### Wiring
+
+```ts
+// EXAMPLE — packages/telemetry/src/metrics.ts
+import { metrics } from "@opentelemetry/api";
+
+const meter = metrics.getMeter("@omnisuite/api");
+
+export const httpRequestsTotal = meter.createCounter("http_requests_total");
+export const httpRequestDuration = meter.createHistogram("http_request_duration_seconds", {
+  unit:        "s",
+  description: "HTTP request latency by route and status",
+});
+```
+
+The request-logging middleware (§ 7a) records both the counter and the histogram on every request — same span as the structured log line.
+
+### What never to do
+
+- Don't add high-cardinality labels (user IDs, request IDs, raw paths). Use traces (§ 31) for that.
+- Don't expose `/metrics` publicly — auth-gate it.
+- Don't measure latency in the application layer if a sidecar / proxy already does so (avoid double-counting).
 
 ---
 
 ## § 32 Rate-Limit Response Handling
 
-**Server side:** rate limits return a `FailedDTO` with HTTP 429 (extend `DTO_CODE` if not present). Body includes `retryAfter: number` (seconds).
+### Server side
 
-**Client side:**
+429 responses MUST carry:
+
+- HTTP `Retry-After: <seconds>` header (mandatory — clients respect the header, not a JSON field).
+- HTTP `X-RateLimit-Limit: <max>`, `X-RateLimit-Remaining: 0`, `X-RateLimit-Reset: <unix-seconds>` headers on every response (not just 429s), so clients can back off proactively.
+- Body: `FailedDTO` with code 429 and `error: { retryAfter: number }` for parity with the wire contract (§ 5a).
+
+### Quota tiers
+
+| Tier | Default limit | Override |
+|------|---------------|----------|
+| Per-IP (unauthenticated) | 60 req / min | Public routes only — login, signup |
+| Per-user (authenticated) | 600 req / min | Default for `safeProc` and authed REST routes |
+| Per-tenant (when applicable) | 6000 req / min | Aggregated across users in the same tenant |
+| Per-endpoint (sensitive) | 10 req / min | Auth endpoints, password reset, account creation |
+
+The strictest applicable limit wins. Service-token bypass (§ 7a) is exempt from per-user but NOT from per-tenant.
+
+### Client side
+
 - `_view.tsx` shows a toast: `t("rateLimit.tryAgainIn", { seconds: result.error.retryAfter })`.
 - Repos do **not** auto-retry on 429 — that's the user's choice.
-- Background jobs (§ 18) DO auto-retry on 429 with backoff.
+- Background jobs (§ 18) DO auto-retry on 429 with exponential backoff, capped at 5 attempts.
 
 ---
 
@@ -3091,9 +4227,10 @@ Before opening a PR:
 - [ ] No `enum` — uses `as const` + union
 - [ ] No `T`-prefixed type aliases
 - [ ] No `console.*`
-- [ ] All async Repo/Presenter methods accept `signal: AbortSignal`
+- [ ] All async Repo/Presenter/Service methods accept `signal?: AbortSignal` (optional — Decision #28)
+- [ ] No `new AbortController()` outside the four canonical files (§ 7c) — components use `usePresenterQuery` / `usePresenterMutation` / `useDebouncedPresenterCheck`; tests omit `signal` or use `AbortSignal.abort()` / `AbortSignal.timeout(ms)`
 - [ ] No direct fetch/axios calls in components or hooks
-- [ ] `DTO<T>` / `PAGINATED_DTO<T>` returned from Repo and Presenter
+- [ ] `DTO<T>` returned from Repo, Presenter, and Service — lists use `DTO<Paginated<T>>` (no `PAGINATED_DTO<T>` in new code — Decision #30)
 - [ ] New shared types in `packages/models/` (interim: `packages/features/**/models/` until `@repo/models` exists)
 - [ ] No `../../` relative imports — all cross-folder imports use a path alias
 - [ ] No logic in `page.tsx` / `_view.tsx` / `_form.tsx` — logic lives in Utils
@@ -3112,6 +4249,17 @@ Before opening a PR:
 - [ ] Async validation: debounced, abortable, re-validated on submit
 - [ ] All user-visible strings use translation keys (no hardcoded English)
 - [ ] App-level `.env` loaded with `{ override: true }`
+- [ ] REST 429 responses include `Retry-After` and `X-RateLimit-*` headers (§ 32)
+- [ ] POST endpoints that trigger external side effects accept `Idempotency-Key` (§ 17a)
+- [ ] List queries that need joined data use Drizzle relational queries — no per-row follow-up (§ 7b)
+- [ ] tRPC procedure inputs are wrapped in `z.object({...})` — no bare scalars (§ 7)
+- [ ] New `Generic*` component ships with an axe-core test assertion (§ 28)
+- [ ] **Storefront** route exports `generateMetadata` with `title` / `description` / canonical URL / OG image (§ 13a)
+- [ ] **Storefront** indexable pages emit JSON-LD via the `JsonLd` component — `Product` / `BreadcrumbList` / etc. as appropriate (§ 13a)
+- [ ] **Storefront** images use `next/image` with explicit `width` + `height`; above-the-fold uses `priority` (§ 13a)
+- [ ] **Storefront** `sitemap.ts` / `robots.ts` reflect this route if indexable; never both `noindex` and listed in sitemap (§ 13a)
+- [ ] **Admin** routes set `X-Robots-Tag: noindex, nofollow` in routing middleware (§ 13a)
+- [ ] **Storefront** CWV budgets met — P75 mobile LCP ≤ 2.5s, INP ≤ 200ms, CLS ≤ 0.10 (Lighthouse CI green) (§ 13a, Decision #29)
 - [ ] `tsc --noEmit` passes with zero errors
 
 ---
